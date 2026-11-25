@@ -56,7 +56,7 @@ class HarnessSegmentationService:
         *,
         model_path: Path | str | None = None,
         minimum_component_area_ratio: float = 0.00008,
-        closing_kernel_size: int = 5,
+        closing_kernel_size: int = 3,
         closing_iterations: int = 1,
     ) -> None:
         self.minimum_component_area_ratio = minimum_component_area_ratio
@@ -145,6 +145,11 @@ class HarnessSegmentationService:
             logger.warning("YOLO inference failed, falling back to hybrid CV pipeline: %s", exc)
             return None
 
+    _NEIGHBOR_KERNEL = np.array(
+        [[1, 1, 1], [1, 0, 1], [1, 1, 1]],
+        dtype=np.uint8,
+    )
+
     def segment(
         self,
         image: ImageArray,
@@ -158,104 +163,71 @@ class HarnessSegmentationService:
         if yolo_result is not None:
             return yolo_result
 
-        # 2. Universal Hybrid Computer Vision Pipeline
+        # 2. Hybrid Computer Vision Pipeline
         h, w = image.shape[:2]
         total_pixels = float(h * w)
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        gray_blur = cv2.GaussianBlur(gray, (3, 3), 0)
 
-        # A. Background illumination polarity check
-        inset_y = max(4, int(h * 0.02))
-        inset_x = max(6, int(w * 0.025))
-        inset_border = np.concatenate((
-            gray[inset_y, inset_x:-inset_x],
-            gray[-inset_y, inset_x:-inset_x],
-            gray[inset_y:-inset_y, inset_x],
-            gray[inset_y:-inset_y, -inset_x],
-        ))
-        border_median_gray = float(np.median(inset_border))
+        border_median_gray = self._estimate_border_median(gray)
         bg_is_light = border_median_gray > 127.0
 
-        # B. Dynamic background subtraction using morphological opening with large kernel
-        bg_kernel_w = max(31, int(w * 0.04) | 1)
-        bg_kernel_h = max(31, int(h * 0.08) | 1)
-        bg_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (bg_kernel_w, bg_kernel_h))
-
-        if bg_is_light:
-            # Dark foreground on light board
-            bg_est = cv2.morphologyEx(gray, cv2.MORPH_DILATE, bg_kernel)
-            diff = cv2.subtract(bg_est, gray)
-        else:
-            # Light foreground on dark background
-            bg_est = cv2.morphologyEx(gray, cv2.MORPH_ERODE, bg_kernel)
-            diff = cv2.subtract(gray, bg_est)
-
-        # C. Multi-cue thresholding
-        otsu_val, base_mask = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-
-        # Adaptive thresholding for thin branches
-        adapt_mask = cv2.adaptiveThreshold(
-            gray,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY_INV if bg_is_light else cv2.THRESH_BINARY,
-            max(15, (min(h, w) // 30) | 1),
-            10,
+        raw_mask, otsu_val = self._build_raw_foreground_mask(
+            gray_blur=gray_blur,
+            hsv=hsv,
+            lab=lab,
+            bg_is_light=bg_is_light,
+            border_median_gray=border_median_gray,
         )
 
-        # Color wire detection (saturated colored insulation stands out from monochrome board)
-        sat_mask = ((hsv[:, :, 1] > 38) & (hsv[:, :, 2] > 40)).astype(np.uint8) * 255
-
-        # D. Tubular ridge detection (approximates Hessian wire vesselness)
-        # Using difference of directional Gaussian blurs or Scharr gradients
-        grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-        grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        grad_mag = cv2.magnitude(grad_x, grad_y)
-        grad_norm = cv2.normalize(grad_mag, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-        ridge_mask = cv2.adaptiveThreshold(
-            grad_norm, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 21, -8
+        # Keep pre-filter morphological close tight (<= 3 px) so board stickers
+        # near wires do not bridge onto the harness trunk.
+        bridge_size = max(3, min(3, self.closing_kernel_size) | 1)
+        closing_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_size, bridge_size))
+        closed_mask = cv2.morphologyEx(
+            raw_mask, cv2.MORPH_CLOSE, closing_kernel, iterations=self.closing_iterations
         )
 
-        # E. Combine multi-cue evidence
-        combined_raw = cv2.bitwise_or(base_mask, sat_mask)
-        combined_raw = cv2.bitwise_or(combined_raw, cv2.bitwise_and(adapt_mask, ridge_mask))
-
-        # Morphological smoothing
-        closing_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE,
-            (self.closing_kernel_size, self.closing_kernel_size),
-        )
-        closed_mask = cv2.morphologyEx(combined_raw, cv2.MORPH_CLOSE, closing_kernel, iterations=self.closing_iterations)
-
-        # F. Board text, printed markings, and fixture line suppression
         cleaned_mask, removed_text_count, excluded_border_count = self._suppress_text_and_board_clutter(
-            closed_mask, gray, hsv, self.minimum_component_area_ratio
+            closed_mask,
+            gray_blur,
+            hsv,
+            self.minimum_component_area_ratio,
+            bg_is_light=bg_is_light,
         )
 
-        # Zero outermost 2px boundary to eliminate camera framing and adaptive threshold edge noise
+        # Fill tiny internal glare pinholes without flooding spaces between wires.
+        cleaned_mask = self._fill_small_holes(cleaned_mask, max_hole_area=120)
+
+        # Zero outermost 2 px boundary to eliminate camera frame edge noise.
         cleaned_mask[0:2, :] = 0
         cleaned_mask[-2:, :] = 0
         cleaned_mask[:, 0:2] = 0
         cleaned_mask[:, -2:] = 0
 
-        # G. Contour & Skeleton generation
-        contours, _ = cv2.findContours(cleaned_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        # Generate contour, skeleton, and isolated harness from the exact same mask.
+        contours, _ = cv2.findContours(cleaned_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         contour_image = image.copy()
         cv2.drawContours(contour_image, contours, -1, (0, 0, 255), 2, cv2.LINE_AA)
 
-        skeleton = skeletonize(cleaned_mask > 0)
-        skeleton_image = np.zeros_like(cleaned_mask)
-        skeleton_image[skeleton] = 255
+        # Fill larger internal cavities inside connectors/bundles only for skeletonization
+        # so specular highlights do not create false loops in the centreline.
+        skel_input = self._fill_small_holes(
+            cleaned_mask,
+            max_hole_area=max(600, int(total_pixels * 0.0015)),
+        )
+        raw_skeleton = skeletonize(skel_input > 0).astype(np.uint8) * 255
+        skeleton_image = self._prune_skeleton(raw_skeleton, skel_input, min_spur_len=16)
 
         occupied_pixels = int(cv2.countNonZero(cleaned_mask))
         occupied_percentage = round(occupied_pixels * 100.0 / total_pixels, 3)
 
-        # H. Isolated harness on pure white background
         isolated_harness = np.full_like(image, 255)
         isolated_harness[cleaned_mask > 0] = image[cleaned_mask > 0]
 
-        # Quality & confidence scoring
         model_status_msg = "YOLO_WEIGHTS_MISSING (Custom dataset training required; fallback to hybrid CV pipeline)"
         confidence = 0.85 if occupied_percentage > 1.5 else 0.65
 
@@ -277,20 +249,166 @@ class HarnessSegmentationService:
         )
 
     @staticmethod
+    def _estimate_border_median(gray: ImageArray) -> float:
+        h, w = gray.shape[:2]
+        inset_y = max(4, int(h * 0.02))
+        inset_x = max(6, int(w * 0.025))
+        inset_border = np.concatenate((
+            gray[inset_y, inset_x:-inset_x],
+            gray[-inset_y, inset_x:-inset_x],
+            gray[inset_y:-inset_y, inset_x],
+            gray[inset_y:-inset_y, -inset_x],
+        ))
+        return float(np.median(inset_border))
+
+    @staticmethod
+    def _build_raw_foreground_mask(
+        *,
+        gray_blur: ImageArray,
+        hsv: ImageArray,
+        lab: ImageArray,
+        bg_is_light: bool,
+        border_median_gray: float,
+    ) -> tuple[ImageArray, float]:
+        """Extract candidate wire/connector pixels while rejecting bright stickers and pale jigs."""
+        h, w = gray_blur.shape[:2]
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
+        lightness = lab[:, :, 0]
+
+        bg_size = max(45, int(min(h, w) * 0.09) | 1)
+        bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bg_size, bg_size))
+        thin_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+
+        if bg_is_light:
+            bg_local = cv2.morphologyEx(gray_blur, cv2.MORPH_CLOSE, bg_kernel)
+            # Keep border-touching relays/connectors contrasted against the board background.
+            bg_local = np.maximum(bg_local, np.uint8(min(255.0, border_median_gray * 0.85)))
+            diff = cv2.subtract(bg_local, gray_blur)
+            otsu_val, _ = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+
+            # Gate by HSV Value (< 168 / 178) so bright printed purple/pink stickers with
+            # lower green channel do not masquerade as dark wires.
+            broad_fg = (diff > 48) & (gray_blur < 138) & (val < 168)
+            thin_ridge = cv2.morphologyEx(gray_blur, cv2.MORPH_BLACKHAT, thin_kernel)
+            thin_fg = (thin_ridge > 40) & (gray_blur < 155) & (val < 178)
+
+            # Capture deep blue/colored connectors and ultra-vivid colored wire strands,
+            # while ignoring bright pastel yellow/purple printed instruction cards.
+            chroma_fg = ((sat > 115) & (lightness < 118) & (val < 195)) | (sat > 180)
+        else:
+            bg_local = cv2.morphologyEx(gray_blur, cv2.MORPH_OPEN, bg_kernel)
+            diff = cv2.subtract(gray_blur, bg_local)
+            otsu_val, otsu_mask = cv2.threshold(diff, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+
+            broad_fg = (otsu_mask > 0) & (diff > 25)
+            thin_ridge = cv2.morphologyEx(gray_blur, cv2.MORPH_TOPHAT, thin_kernel)
+            thin_fg = thin_ridge > 32
+            chroma_fg = (sat > 90) & (val > 50)
+
+        raw_mask = (broad_fg | thin_fg | chroma_fg).astype(np.uint8) * 255
+        return raw_mask, float(otsu_val)
+
+    @staticmethod
+    def _fill_small_holes(mask: ImageArray, *, max_hole_area: int) -> ImageArray:
+        """Fill enclosed background holes up to *max_hole_area* pixels."""
+        filled = mask.copy()
+        contours_all, hierarchy = cv2.findContours(filled, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hierarchy is not None:
+            for idx, h_info in enumerate(hierarchy[0]):
+                if h_info[3] != -1 and cv2.contourArea(contours_all[idx]) <= max_hole_area:
+                    cv2.drawContours(filled, contours_all, idx, 255, -1)
+        return filled
+
+    @classmethod
+    def _prune_skeleton(
+        cls,
+        skeleton: ImageArray,
+        mask: ImageArray,
+        *,
+        min_spur_len: int = 16,
+    ) -> ImageArray:
+        """Prune short noise/corner spurs using local mask thickness without removing real branches."""
+        sk = (skeleton > 0).astype(np.uint8)
+        if cv2.countNonZero(sk) == 0:
+            return np.zeros_like(skeleton)
+
+        dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+        h, w = sk.shape
+
+        for _ in range(4):
+            deg = cv2.filter2D(sk, cv2.CV_8U, cls._NEIGHBOR_KERNEL, borderType=cv2.BORDER_CONSTANT) * sk
+            endpoints = np.argwhere(deg == 1)
+            if len(endpoints) == 0:
+                break
+
+            to_remove: list[tuple[int, int]] = []
+            for ey, ex in endpoints:
+                if sk[ey, ex] == 0:
+                    continue
+                path = [(int(ey), int(ex))]
+                prev: tuple[int, int] | None = None
+                cy, cx = int(ey), int(ex)
+                arc_len = 0.0
+                hit_junction = False
+                junction_r = 0.0
+
+                while len(path) < 70:
+                    y0, y1 = max(0, cy - 1), min(h, cy + 2)
+                    x0, x1 = max(0, cx - 1), min(w, cx + 2)
+                    nbs = [
+                        (ny, nx)
+                        for ny in range(y0, y1)
+                        for nx in range(x0, x1)
+                        if (ny, nx) != (cy, cx) and (ny, nx) != prev and sk[ny, nx]
+                    ]
+                    if not nbs:
+                        break
+                    if len(nbs) > 1 or deg[cy, cx] >= 3:
+                        hit_junction = True
+                        junction_r = float(dt[cy, cx])
+                        break
+
+                    ny, nx = nbs[0]
+                    arc_len += 1.414 if (ny != cy and nx != cx) else 1.0
+                    if deg[ny, nx] >= 3:
+                        hit_junction = True
+                        junction_r = float(dt[ny, nx])
+                        break
+                    path.append((ny, nx))
+                    prev = (cy, cx)
+                    cy, cx = ny, nx
+
+                if hit_junction and arc_len <= max(float(min_spur_len), 1.85 * junction_r):
+                    to_remove.extend(path)
+
+            if not to_remove:
+                break
+            for py, px in to_remove:
+                sk[py, px] = 0
+
+        # Drop tiny isolated skeleton specks when a main skeleton structure exists.
+        sk_count, sk_labels, sk_stats, _ = cv2.connectedComponentsWithStats(sk, connectivity=8)
+        if sk_count > 2:
+            max_sk_area = int(np.max(sk_stats[1:, cv2.CC_STAT_AREA]))
+            if max_sk_area >= 100:
+                for lbl in range(1, sk_count):
+                    if int(sk_stats[lbl, cv2.CC_STAT_AREA]) < 12:
+                        sk[sk_labels == lbl] = 0
+
+        return sk * 255
+
+    @staticmethod
     def _suppress_text_and_board_clutter(
         mask: ImageArray,
         grayscale: ImageArray,
         hsv: ImageArray,
         min_area_ratio: float,
+        *,
+        bg_is_light: bool = True,
     ) -> tuple[ImageArray, int, int]:
-        """Discriminate true wire strands and connectors from board markings and printed text.
-
-        Uses geometric descriptors:
-        - Text character height vs width (aspect ratio) and small isolated bounding box size.
-        - Text stroke thickness regularity vs elongated continuous wire branches.
-        - Topological connectivity to main harness trunk.
-        """
-        component_count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        """Isolate genuine wire harness assemblies while rejecting stickers, text, and border strips."""
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
             mask, connectivity=8
         )
         if component_count <= 1:
@@ -302,75 +420,104 @@ class HarnessSegmentationService:
         removed_text = 0
         excluded_border = 0
 
-        # Absolute and relative area limits
         min_wire_area = max(18, round(total_pixels * min_area_ratio))
 
-        # Find the dominant harness component (usually the central spine/trunk)
-        areas = stats[1:, cv2.CC_STAT_AREA]
-        max_comp_idx = int(np.argmax(areas)) + 1
-        max_area = int(areas[max_comp_idx - 1])
-
-        # A harness trunk typically has significant pixel area or extent across the board
-        has_dominant_trunk = max_area > (total_pixels * 0.008)
-
-        # Create a distance transform of the largest component to test wire proximity
-        trunk_mask = (labels == max_comp_idx).astype(np.uint8) * 255
-        trunk_dist = cv2.distanceTransform(cv2.bitwise_not(trunk_mask), cv2.DIST_L2, 3)
-
-        for label in range(1, component_count):
-            area = int(stats[label, cv2.CC_STAT_AREA])
-            bx = int(stats[label, cv2.CC_STAT_LEFT])
-            by = int(stats[label, cv2.CC_STAT_TOP])
-            bw = int(stats[label, cv2.CC_STAT_WIDTH])
-            bh = int(stats[label, cv2.CC_STAT_HEIGHT])
-            cx, cy = centroids[label]
-
-            # 1. Reject tiny speckle noise
-            if area < min_wire_area:
-                removed_text += 1
-                continue
-
-            # 2. Reject image border artifacts / frame padding
-            touches_border = (bx == 0 or by == 0 or bx + bw >= w or by + bh >= h)
+        # Identify the largest non-border-strip component as the dominant harness assembly.
+        valid_candidates: list[tuple[int, int]] = []
+        border_strip_labels: set[int] = set()
+        for lbl in range(1, component_count):
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            touches_border = bx == 0 or by == 0 or bx + bw >= w or by + bh >= h
             is_narrow_border_strip = touches_border and (
-                (bw <= max(10, int(w * 0.02)) and bh >= int(h * 0.35))
-                or (bh <= max(8, int(h * 0.02)) and bw >= int(w * 0.35))
+                (bw <= max(10, int(w * 0.02)) and bh >= int(h * 0.30))
+                or (bh <= max(10, int(h * 0.03)) and bw >= int(w * 0.30))
             )
             if is_narrow_border_strip:
-                excluded_border += 1
-                continue
+                border_strip_labels.add(lbl)
+            elif area >= min_wire_area:
+                valid_candidates.append((area, lbl))
 
-            # 3. Detect printed text labels and board numbers
-            # Characteristics:
-            # - Bounding box is small (height <= 32px or width <= 32px on typical board)
-            # - Moderate solidity (0.3 - 0.7), bounding box aspect ratio close to letters (0.3 - 2.5)
-            # - Completely detached / distant from the main wire harness trunk
-            comp_pixels = labels == label
-            solidity = area / float(max(1, bw * bh))
-            aspect_ratio = float(bw) / float(max(1, bh))
+        excluded_border = len(border_strip_labels)
+        if not valid_candidates:
+            removed_text = (component_count - 1) - excluded_border
+            return cleaned, removed_text, excluded_border
 
-            is_letter_sized = (bw < max(36, int(w * 0.04))) and (bh < max(36, int(h * 0.08)))
-            is_text_aspect = 0.2 < aspect_ratio < 4.5
-            is_text_solidity = 0.20 < solidity < 0.75
+        max_area, max_comp_idx = max(valid_candidates)
+        kept_labels: set[int] = {max_comp_idx}
+        cleaned[labels == max_comp_idx] = 255
 
-            # Minimum distance from main harness trunk
-            min_dist_to_trunk = float(trunk_dist[int(cy), int(cx)]) if has_dominant_trunk else 0.0
+        # Rescue disconnected genuine wire assemblies (e.g. split by white tape wraps or
+        # plastic clips) while discarding detached board stickers, labels, and markings.
+        sat = hsv[:, :, 1]
+        val = hsv[:, :, 2]
 
-            # Isolated text check: letter-sized, text-like solidity/aspect, and detached from trunk
-            if is_letter_sized and is_text_aspect and is_text_solidity and (min_dist_to_trunk > max(28, int(min(h, w) * 0.035))):
-                removed_text += 1
-                continue
+        for _ in range(2):
+            trunk_dist = cv2.distanceTransform(cv2.bitwise_not(cleaned), cv2.DIST_L2, 3)
+            added = False
+            for lbl in range(1, component_count):
+                if lbl in kept_labels or lbl in border_strip_labels:
+                    continue
+                area = int(stats[lbl, cv2.CC_STAT_AREA])
+                if area < min_wire_area:
+                    continue
 
-            # 4. Check for low-contrast grey background lines / table shadows without wire saturation
-            comp_sat_max = int(np.max(hsv[:, :, 1][comp_pixels]))
-            comp_gray_min = int(np.min(grayscale[comp_pixels]))
-            if comp_sat_max < 22 and comp_gray_min > 185 and is_letter_sized:
-                removed_text += 1
-                continue
+                bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+                by = int(stats[lbl, cv2.CC_STAT_TOP])
+                bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+                bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+                comp_pixels = labels == lbl
 
-            cleaned[comp_pixels] = 255
+                solidity = area / float(max(1, bw * bh))
+                span = max(bw, bh)
+                aspect = max(bw / float(max(1, bh)), bh / float(max(1, bw)))
+                min_dist = float(np.min(trunk_dist[comp_pixels]))
 
-        return cleaned, removed_text, excluded_border
+                if not bg_is_light:
+                    # On dark backgrounds, keep large/wire-like light or colored components.
+                    comp_v_med = float(np.median(val[comp_pixels]))
+                    if (area >= max(200, int(total_pixels * 0.002)) and comp_v_med > 70) or min_dist <= 16.0:
+                        cleaned[comp_pixels] = 255
+                        kept_labels.add(lbl)
+                        added = True
+                    continue
+
+                comp_g_med = float(np.median(grayscale[comp_pixels]))
+                comp_g_p25 = float(np.percentile(grayscale[comp_pixels], 25))
+                comp_v_med = float(np.median(val[comp_pixels]))
+                comp_s_med = float(np.median(sat[comp_pixels]))
+
+                # 1. Substantial detached dark wire sub-assemblies (split by white wrap labels)
+                if area >= max(300, int(total_pixels * 0.004)) and comp_g_med < 120 and comp_v_med < 150 and solidity < 0.72:
+                    cleaned[comp_pixels] = 255
+                    kept_labels.add(lbl)
+                    added = True
+                # 2. Elongated thin wire branches separated by plastic ring clips
+                elif (
+                    min_dist <= 28.0
+                    and span >= 28
+                    and (aspect >= 2.2 or solidity < 0.35)
+                    and comp_g_p25 < 115
+                    and comp_g_med < 140
+                    and comp_v_med < 160
+                ):
+                    cleaned[comp_pixels] = 255
+                    kept_labels.add(lbl)
+                    added = True
+                # 3. Close dark connector/wire fragments or vivid colored wire segments
+                elif min_dist <= 8.0 and ((comp_g_med < 110 and comp_v_med < 140) or comp_s_med > 180):
+                    cleaned[comp_pixels] = 255
+                    kept_labels.add(lbl)
+                    added = True
+
+            if not added:
+                break
+
+        removed_text = (component_count - 1) - excluded_border - len(kept_labels)
+        return cleaned, max(0, removed_text), excluded_border
 
 
 harness_segmentation_service = HarnessSegmentationService()

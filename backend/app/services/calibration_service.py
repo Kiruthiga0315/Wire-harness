@@ -34,7 +34,7 @@ Examples:
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 import cv2
 import numpy as np
@@ -154,3 +154,58 @@ def _fallback_calibration(
         "tape_cm_span": None,
         "tape_row_center": None,
     }
+
+
+class CalibrationResolution(NamedTuple):
+    calibrated: bool
+    pixels_per_mm: float
+    provenance: str
+
+
+def resolve_calibration(
+    image: NDArray[np.uint8] | None = None,
+    *,
+    override_pixels_per_mm: float | None = None,
+    config: dict[str, Any] | None = None,
+) -> CalibrationResolution:
+    """Resolve optical calibration from manual override, tape detection, or golden reference config."""
+    if override_pixels_per_mm is not None and override_pixels_per_mm > 0:
+        return CalibrationResolution(
+            calibrated=True,
+            pixels_per_mm=float(override_pixels_per_mm),
+            provenance="manual_override",
+        )
+
+    if image is not None and hasattr(image, "shape") and image.ndim == 3:
+        tape_res = detect_tape_calibration(image)
+        if tape_res.get("method") == "tape_detected" and float(tape_res.get("pixels_per_mm", 0)) > 0:
+            return CalibrationResolution(
+                calibrated=True,
+                pixels_per_mm=float(tape_res["pixels_per_mm"]),
+                provenance="tape_detected",
+            )
+
+    if config and isinstance(config, dict):
+        cfg_calib = config.get("calibration", {})
+        ppm = cfg_calib.get("pixels_per_mm")
+        if ppm and float(ppm) > 0:
+            return CalibrationResolution(
+                calibrated=True,
+                pixels_per_mm=float(ppm),
+                provenance=str(cfg_calib.get("method", "golden_config")),
+            )
+
+    if image is not None and hasattr(image, "shape"):
+        fallback = _fallback_calibration(image, reason="proportional")
+        ppm = fallback.get("pixels_per_mm", 0.0)
+        return CalibrationResolution(
+            calibrated=float(ppm) > 0,
+            pixels_per_mm=float(ppm),
+            provenance=str(fallback.get("method", "fallback")),
+        )
+
+    return CalibrationResolution(
+        calibrated=False,
+        pixels_per_mm=0.0,
+        provenance="uncalibrated",
+    )

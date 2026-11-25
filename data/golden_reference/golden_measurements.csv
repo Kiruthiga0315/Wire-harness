@@ -33,3 +33,5 @@ CP-T32,terminal,T32,J01,B-J01-T32,branch_length,390.0,mm,20.0,1254,56,45,45,0.95
 CP-T34,terminal,T34,J21,B-J21-T34,branch_length,200.0,mm,15.0,1672,86,45,45,0.95,CONFIRMED,J21 - T34 = 20 cm
 CP-T35,terminal,T35,J01,B-J01-T35,branch_length,390.0,mm,20.0,1791,358,45,45,0.95,CONFIRMED,J1 - T1 = 39 cm
 CP-T36,terminal,T36,J01,B-J01-T36,branch_length,150.0,mm,15.0,718,136,45,45,0.95,CONFIRMED,Manually placed checkpoint
+CP-T37,terminal,T01,J01,B-J01-T01,branch_length,390.0,mm,20.0,130,272,45,45,0.95,CONFIRMED,J1 - T1 = 39 cm
+CP-T39,terminal,T39,J01,B-J01-T01,branch_length,390.0,mm,20.0,1131,61,45,45,0.95,CONFIRMED,J1 - T1 = 39 cm
