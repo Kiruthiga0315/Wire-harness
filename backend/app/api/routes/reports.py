@@ -38,7 +38,7 @@ def _png_data_url(image: ImageArray) -> str:
     return f"data:image/png;base64,{payload}"
 
 
-def _generate_demo_report(db: Session) -> tuple[ProductModel, InspectionReportResult]:
+def _generate_demo_report(db: Session, image: ImageArray) -> tuple[ProductModel, InspectionReportResult]:
     model = db.scalar(select(ProductModel).where(ProductModel.model_id == DEMO_MODEL_ID))
     if model is None:
         raise HTTPException(status_code=404, detail="Demo product model not found")
@@ -54,8 +54,6 @@ def _generate_demo_report(db: Session) -> tuple[ProductModel, InspectionReportRe
     if not checkpoints:
         raise HTTPException(status_code=422, detail="No enabled demo checkpoints are configured")
 
-    active = active_image_service.get_active_image()
-    image = active.bgr_image
     try:
         return model, reporting_service.generate(model, checkpoints, image)
     except (ValueError, RuntimeError) as exc:
@@ -68,8 +66,8 @@ def _generate_demo_report(db: Session) -> tuple[ProductModel, InspectionReportRe
     summary="Generate the complete demonstration inspection report",
 )
 def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
-    model, report = _generate_demo_report(db)
     active = active_image_service.get_active_image()
+    model, report = _generate_demo_report(db, active.bgr_image)
     graph = report.graph
     inspection = report.inspection
     pixels_per_cm = 9.16
@@ -85,7 +83,7 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
     colored_tapes = None
     topology_summary = None
     terminal_identifications = None
-    spine_node_count = 4
+    spine_node_count = None
 
     try:
         from app.services.golden_inspection_service import golden_inspection_service
@@ -94,7 +92,7 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
         topology_summary = golden_res.topology_summary
         terminal_identifications = golden_res.terminal_identifications
         if topology_summary:
-            spine_node_count = topology_summary.get("node_count", 4)
+            spine_node_count = topology_summary.get("node_count")
     except Exception:
         pass
 
@@ -161,8 +159,8 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
 
 @router.get("/demo/export.csv", summary="Export the demonstration report as CSV")
 def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
-    model, report = _generate_demo_report(db)
     active = active_image_service.get_active_image()
+    model, report = _generate_demo_report(db, active.bgr_image)
     pixels_per_cm = 9.16
     try:
         from app.services.golden_reference_service import golden_reference_service
@@ -200,10 +198,17 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
 
     # Topology Counters
     if topology_summary:
-        writer.writerow(["TOPOLOGY", "TERMINALS", "Terminal Count", "DETECTED", "", str(topology_summary.get("terminal_count", 39)), "", "1.000", "", "", "", "", ""])
-        writer.writerow(["TOPOLOGY", "JUNCTIONS", "Junction Count", "DETECTED", "", str(topology_summary.get("junction_count", 4)), "", "1.000", "", "", "", "", ""])
-        writer.writerow(["TOPOLOGY", "BRANCHES", "Branch Count", "DETECTED", "", str(topology_summary.get("branch_count", 86)), "", "1.000", "", "", "", "", ""])
-        writer.writerow(["TOPOLOGY", "SPINE_NODES", "Spine Node Count", "DETECTED", "", str(topology_summary.get("node_count", 4)), "", "1.000", "", "", "", "", ""])
+        for key, row_id, label in (
+            ("terminal_count", "TERMINALS", "Terminal Count"),
+            ("junction_count", "JUNCTIONS", "Junction Count"),
+            ("branch_count", "BRANCHES", "Branch Count"),
+            ("node_count", "SPINE_NODES", "Spine Node Count"),
+        ):
+            count = topology_summary.get(key)
+            writer.writerow([
+                "TOPOLOGY", row_id, label, "CANDIDATE" if count is not None else "UNAVAILABLE",
+                "", count, "", "", "", "", "", "", "",
+            ])
 
     # Colored tapes records
     if colored_tapes:
@@ -229,11 +234,11 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
                 "ROUTE_LENGTH",
                 f"{jt.get('junction_id')}-{jt.get('terminal_id')}",
                 "Junction to Terminal",
-                jt.get("status", "PASS"),
+                jt.get("status", "REVIEW"),
                 f"{jt.get('expected_mm', '')} mm",
                 f"{jt.get('detected_mm', '')} mm",
                 f"±{jt.get('tolerance_mm', '')} mm",
-                "0.95",
+                "",
                 jt.get("junction_id"),
                 jt.get("terminal_id"),
                 f"{jt.get('detected_cm', '')}",
@@ -244,11 +249,11 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
                 "ROUTE_LENGTH",
                 f"{jj.get('from_junction')}-{jj.get('to_junction')}",
                 "Junction to Junction",
-                jj.get("status", "PASS"),
+                jj.get("status", "REVIEW"),
                 f"{jj.get('expected_mm', '')} mm",
                 f"{jj.get('detected_mm', '')} mm",
                 f"±{jj.get('tolerance_mm', '')} mm",
-                "0.95",
+                "",
                 jj.get("from_junction"),
                 jj.get("to_junction"),
                 f"{jj.get('detected_cm', '')}",
@@ -259,11 +264,11 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
                 "ROUTE_LENGTH",
                 f"{nn.get('from_node')}-{nn.get('to_node')}",
                 "Node to Node (Spine)",
-                nn.get("status", "PASS"),
+                nn.get("status", "REVIEW"),
                 f"{nn.get('expected_mm', '')} mm",
                 f"{nn.get('detected_mm', '')} mm",
                 f"±{nn.get('tolerance_mm', '')} mm",
-                "0.98",
+                "",
                 nn.get("from_node"),
                 nn.get("to_node"),
                 f"{nn.get('detected_cm', '')}",
@@ -277,11 +282,11 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
                 "TERMINAL_IDENTIFICATION",
                 term.get("terminal_id"),
                 f"Coord: ({term.get('location_x')}, {term.get('location_y')}) Parent: {term.get('parent_junction')}",
-                term.get("status", "PASS"),
+                term.get("status", "REVIEW"),
                 f"{term.get('expected_mm', '')} mm",
                 f"{term.get('detected_mm', '')} mm",
                 f"±{term.get('tolerance_mm', '')} mm",
-                f"{term.get('confidence', 0.95):.3f}",
+                term.get("confidence"),
                 term.get("parent_junction"),
                 term.get("terminal_id"),
                 "", "", "",

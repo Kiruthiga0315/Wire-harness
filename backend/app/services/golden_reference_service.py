@@ -48,6 +48,16 @@ class GoldenReferenceService:
                 self.golden_image_path = alt_jpg
         self.sheet_image_path = self.data_dir / "measurement_sheet.png"
 
+    def get_inspection_configuration(self, name: str = "active") -> dict[str, Any]:
+        files = {"active": self.json_path, "confirmed": self.data_dir / "golden_measurements_confirmed.json"}
+        if name not in files:
+            raise ValueError("Unknown reference configuration")
+        with files[name].open(encoding="utf-8") as source:
+            config = json.load(source)
+        if not isinstance(config, dict) or not isinstance(config.get("checkpoints"), list):
+            raise ValueError("Invalid reference checkpoint registry")
+        return config
+
     def get_configuration(self) -> dict[str, Any]:
         """Load and return the complete golden reference configuration."""
         if not self.json_path.exists():

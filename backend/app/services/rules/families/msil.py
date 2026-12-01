@@ -1,235 +1,270 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
-from app.services.rules.schemas import EvidenceRef, InspectionContext, RuleResult
 
-REACTION_PLAN = (
-    "Pink tag + Red tape, segregate, inform supervisor/line leader; "
-    "no rework at visual-inspection stage; record NG details"
+from app.services.rules.schemas import InspectionContext, RuleResult
+from app.services.rules.validation import (
+    DIMENSION_SOURCES, physical_calibration, qualified_observation,
+    uncertainty_bounds, valid_number,
 )
+from app.services.rules.specification import Dimension, FactorySpecification
+
+CATEGORIES = ("main_trunk", "branch_wire", "single_wire", "clamp_to_clamp")
+CHART = "Tolerance Chart for MSIL"
+
+
+@dataclass
+class Limits:
+    measurement_category: str | None = None
+    nominal_mm: float | None = None
+    positive_tolerance_mm: float | None = None
+    negative_tolerance_mm: float | None = None
+    lower_limit_mm: float | None = None
+    upper_limit_mm: float | None = None
+    tolerance_source: str = CHART
+    source_revision: str | None = None
+    issue: str | None = None
+
+
+def resolve_tolerance(
+    subject,
+    nominal_mm,
+    pack,
+    dimension: Dimension | None = None,
+    specification: FactorySpecification | None = None,
+) -> Limits:
+    normalized = str(subject).strip().lower().replace("-", " to ").replace("_", " ")
+    mapping = {
+        key.lower().replace("-", " to "): value
+        for key, value in pack["subject_column_mapping"].items()
+    }
+    category = (
+        subject
+        if subject in CATEGORIES
+        else mapping.get(normalized, normalized.replace(" ", "_"))
+    )
+    limits = Limits(measurement_category=category if category in CATEGORIES else None)
+    if not valid_number(nominal_mm) or nominal_mm <= 0:
+        limits.issue = "Missing or invalid nominal engineering dimension"
+        return limits
+    limits.nominal_mm = nominal_mm
+    if category not in CATEGORIES:
+        limits.issue = "Unknown measurement subject"
+        return limits
+    override = dimension.override if dimension else None
+    if override:
+        if not (
+            specification
+            and specification.approved
+            and override.approved
+            and override.part_no == specification.part_no
+            and override.drawing_revision == specification.drawing_revision
+            and override.checkpoint_id == dimension.checkpoint_id
+            and override.nominal_mm == nominal_mm
+        ):
+            limits.issue = (
+                "Drawing override requires approval and matching applicability"
+            )
+            return limits
+        pos, neg = override.positive_mm, override.negative_mm
+        limits.tolerance_source, limits.source_revision = (
+            override.source,
+            override.drawing_revision,
+        )
+    else:
+        for row in pack["nominal_classes"]:
+            if "above_nominal_mm" in row:
+                matches = nominal_mm > row["above_nominal_mm"]
+            else:
+                matches = (
+                    row.get("min_nominal_mm", 0) <= nominal_mm <= row["max_nominal_mm"]
+                )
+            if matches:
+                pos, neg = row[category]["tol_pos"], row[category]["tol_neg"]
+                break
+        else:
+            limits.issue = "Fractional nominal between chart bands requires engineering confirmation"
+            return limits
+        if not all(valid_number(x) and x >= 0 for x in (pos, neg)):
+            limits.issue = "Tolerance unspecified for this category and nominal"
+            return limits
+    if not all(valid_number(x) and x >= 0 for x in (pos, neg)):
+        limits.issue = "Invalid tolerance magnitude"
+        return limits
+    low, high = nominal_mm - neg, nominal_mm + pos
+    if not (valid_number(low) and valid_number(high) and low <= high):
+        limits.issue = "Unrepresentable tolerance bounds"
+        return limits
+    limits.positive_tolerance_mm, limits.negative_tolerance_mm = pos, neg
+    limits.lower_limit_mm, limits.upper_limit_mm = low, high
+    return limits
 
 
 def get_tolerance_for_nominal(
-    nominal_mm: float,
-    subject: str,
-    pack_data: dict[str, Any],
-    checkpoint_id: str | None = None,
-    variant: str | None = None,
-) -> tuple[float, float, str]:
-    """Return (tol_pos, tol_neg, rule_source).
+    nominal_mm, subject, pack_data, checkpoint_id=None, variant=None
+):
+    limits = resolve_tolerance(subject, nominal_mm, pack_data)
+    return (
+        limits.positive_tolerance_mm,
+        limits.negative_tolerance_mm,
+        limits.tolerance_source,
+    )
 
-    Checks variant overrides first, then maps subject to column and finds
-    the nominal class in the MSIL tolerance chart.
-    """
-    # 1. Variant specific override (drawing special tolerance) beats default
-    if variant and checkpoint_id:
-        v_overrides = pack_data.get("variant_overrides", {}).get(variant, {})
-        if checkpoint_id in v_overrides:
-            override = v_overrides[checkpoint_id]
-            pos = float(override.get("tol_pos", 15.0))
-            neg = float(override.get("tol_neg", 0.0))
-            return pos, neg, f"Drawing Special Tolerance ({variant} {checkpoint_id})"
 
-    # 2. Subject column mapping
-    mapping = pack_data.get("subject_column_mapping", {})
-    if subject in ("main_trunk", "branch_wire", "single_wire", "clamp_to_clamp"):
-        col_name = subject
+def evaluate_dimension(context, pack, dimension):
+    cid = dimension.checkpoint_id
+    limits = resolve_tolerance(
+        dimension.subject, dimension.nominal_mm, pack, dimension, context.specification
+    )
+    obs = context.observations.get(f"MSIL-TOL-{cid}")
+    actual = obs.value if obs and valid_number(obs.value) and obs.value >= 0 else None
+    uncertainty = obs.uncertainty_mm if obs else None
+    policy = dimension.wi79_policy if dimension.wi79_approval else "unresolved"
+    low, high = limits.lower_limit_mm, limits.upper_limit_mm
+    effective_low = low
+    constraint = None
+    if limits.measurement_category == "clamp_to_clamp":
+        constraint = f"WI79 rev 08: {policy}"
+        if policy == "no_negative" and low is not None:
+            effective_low = dimension.nominal_mm
+    general = resolve_tolerance(dimension.subject, dimension.nominal_mm, pack) if dimension.override else limits
+    general_numeric = None
+    if general.lower_limit_mm is not None and actual is not None:
+        general_numeric = general.lower_limit_mm <= actual <= general.upper_limit_mm
+    numeric = None if low is None or actual is None else low <= actual <= high
+    calibrated = physical_calibration(context.vision)
+    interval = uncertainty_bounds(actual, uncertainty) if actual is not None else None
+    deviation = (
+        actual - limits.nominal_mm
+        if actual is not None and limits.nominal_mm is not None else None
+    )
+    spec = context.specification
+    if limits.issue:
+        status, reason = "REVIEW", limits.issue
+    elif not (
+        spec
+        and spec.approved
+        and spec.part_no == context.part_no
+        and spec.variant == context.variant
+        and dimension.source
+        and dimension.confirmed
+        and dimension.geometry
+        and dimension.start_component
+        and dimension.end_component
+        and dimension.start_component != dimension.end_component
+    ):
+        status, reason = (
+            "REVIEW",
+            "Engineering dimension, applicability or measurement geometry requires confirmation",
+        )
+    elif not calibrated:
+        status, reason = (
+            "REVIEW",
+            f"Physical calibration unverified ({context.vision.calibration_provenance})",
+        )
+    elif (
+        not context.reference_verified
+        or not context.acquisition_verified
+        or context.acquisition_issue
+        or not context.vision.image_quality.passed
+        or not valid_number(context.vision.alignment_confidence)
+        or not 0.85 <= context.vision.alignment_confidence <= 1
+    ):
+        status, reason = (
+            "REVIEW",
+            "Reference or acquisition evidence requires verification",
+        )
+    elif (
+        actual is None
+        or not qualified_observation(obs, DIMENSION_SOURCES, context.operator_verified)
+        or obs.geometry != dimension.geometry
+    ):
+        status, reason = (
+            "NOT_EVALUATED",
+            "Valid measured dimension with the specified geometry is unavailable",
+        )
+    elif interval is None or not valid_number(deviation):
+        status, reason = "REVIEW", "Invalid uncertainty or derived measurement arithmetic"
+    elif uncertainty and (
+        interval[1] >= effective_low
+        and interval[0] <= high
+        and (interval[0] < effective_low or interval[1] > high)
+    ):
+        status, reason = (
+            "REVIEW",
+            "Measurement uncertainty intersects an acceptance boundary",
+        )
+    elif actual < effective_low or actual > high:
+        status, reason = "FAIL", "Measurement outside applicable dimensional limits"
+    elif (
+        constraint
+        and policy == "unresolved"
+        and interval[0] < dimension.nominal_mm
+    ):
+        status, reason = (
+            "REVIEW",
+            "Negative clamp deviation requires resolution of WI79 precedence",
+        )
     else:
-        col_name = mapping.get(subject, "branch_wire")
-
-    # 3. Find nominal class
-    nominal_classes = pack_data.get("nominal_classes", [])
-    for cls in nominal_classes:
-        min_n = float(cls.get("min_nominal_mm", 0.0))
-        max_n = float(cls.get("max_nominal_mm", 999999.0))
-        if min_n <= nominal_mm <= max_n:
-            col_data = cls.get(col_name)
-            if col_data:
-                pos = col_data.get("tol_pos")
-                neg = col_data.get("tol_neg")
-                pos_val = float(pos) if pos is not None else 20.0
-                neg_val = float(neg) if neg is not None else 0.0
-                return pos_val, neg_val, f"MSIL Chart ({col_name} <= {max_n:.0f} mm)"
-
-    return 20.0, 0.0, "MSIL Chart (default branch)"
+        status, reason = "PASS", "Verified dimension within applicable limits"
+    return RuleResult(
+        rule_id=f"MSIL-TOL-{cid}",
+        family="msil_tolerances",
+        name=cid,
+        source_doc=limits.tolerance_source,
+        severity="UNCLASSIFIED",
+        status=status,
+        expected=limits.nominal_mm,
+        actual=actual,
+        reason=reason,
+        reaction_plan=""
+        if status == "PASS"
+        else "Record finding and request authorized disposition.",
+        dimension={
+            **vars(limits),
+            "checkpoint_id": cid,
+            "measurement_subject": dimension.subject,
+            "drawing_source": dimension.source,
+            "actual_mm": actual,
+            "deviation_mm": deviation if valid_number(deviation) else None,
+            "effective_lower_limit_mm": effective_low,
+            "within_tolerance": numeric,
+            "general_msil_lower_mm": general.lower_limit_mm,
+            "general_msil_upper_mm": general.upper_limit_mm,
+            "general_msil_within_tolerance": general_numeric,
+            "calibration_method": context.vision.calibration_provenance,
+            "calibration_validity": calibrated,
+            "calibration_record": context.vision.features.get("calibration_record"),
+            "measurement_uncertainty": uncertainty if valid_number(uncertainty) else None,
+            "measurement_uncertainty_status": (
+                "unknown" if uncertainty is None else
+                "invalid" if not valid_number(uncertainty) or uncertainty < 0
+                or (actual is not None and interval is None) else "reported"
+            ),
+            "applicable_additional_constraints": constraint,
+            "constraint_approval": dimension.wi79_approval,
+            "evidence_status": obs.state if obs else "missing",
+            "evidence_reference": obs.reference if obs else None,
+        },
+    )
 
 
 def evaluate_msil_tolerances(
-    context: InspectionContext,
-    pack_data: dict[str, Any],
+    context: InspectionContext, pack_data: dict[str, Any]
 ) -> list[RuleResult]:
-    results: list[RuleResult] = []
-    checkpoints = context.vision.checkpoints
-    calibrated = context.vision.calibrated
-    alignment_confidence = context.vision.alignment_confidence
-
-    guard_cfg = pack_data.get("negative_side_guard", {})
-    guard_enabled = guard_cfg.get("enabled", True)
-    guard_ratio = float(guard_cfg.get("threshold_ratio", 0.80))
-    min_align = float(pack_data.get("quality_gates", {}).get("min_alignment_confidence", 0.85))
-
-    if not calibrated or alignment_confidence < min_align:
-        # All dimensional rules become NOT_EVALUATED
-        for cp in checkpoints:
-            cid = cp.get("checkpoint_id", "CP-UNKNOWN")
-            exp = cp.get("expected_value")
-            results.append(
-                RuleResult(
-                    rule_id=f"MSIL-TOL-{cid}",
-                    family="msil_tolerances",
-                    name=f"MSIL Dimensional Tolerance {cid}",
-                    source_doc="MSIL Tolerance Chart / Engineering Drawing",
-                    severity="CRITICAL" if cp.get("type") in ("terminal", "node_distance") else "MAJOR",
-                    status="NOT_EVALUATED",
-                    mandatory=True,
-                    expected=f"{exp} mm" if exp is not None else None,
-                    actual=None,
-                    reason=f"Optical calibration unverified or blueprint alignment confidence below {min_align:.2f}; rule not evaluated.",
-                    reaction_plan=REACTION_PLAN,
-                )
+    dimensions = (
+        {d.checkpoint_id: d for d in context.specification.dimensions}
+        if context.specification
+        else {}
+    )
+    for cp in context.vision.checkpoints:
+        cid = cp["checkpoint_id"]
+        if cid not in dimensions:
+            nominal = cp.get("nominal_mm", cp.get("expected_value"))
+            dimensions[cid] = Dimension(
+                checkpoint_id=cid,
+                subject=cp.get("subject"),
+                nominal_mm=nominal if valid_number(nominal) and nominal > 0 else None,
             )
-        return results
-
-    for cp in checkpoints:
-        cid = cp.get("checkpoint_id", "CP-UNKNOWN")
-        ctype = cp.get("type", "terminal")
-        exp = cp.get("expected_value") if cp.get("expected_value") is not None else cp.get("nominal_mm")
-        det = cp.get("detected_value") if cp.get("detected_value") is not None else cp.get("measured_mm")
-        ref_status = cp.get("status", "CONFIRMED")
-        subject = cp.get("subject", "Protector-End branch" if ctype == "terminal" else "Clamp-Clamp")
-
-        if exp is None:
-            results.append(
-                RuleResult(
-                    rule_id=f"MSIL-TOL-{cid}",
-                    family="msil_tolerances",
-                    name=f"MSIL Dimensional Tolerance {cid}",
-                    source_doc="MSIL Tolerance Chart / Engineering Drawing",
-                    severity="MAJOR",
-                    status="NOT_EVALUATED",
-                    mandatory=False,
-                    expected=None,
-                    actual=None,
-                    reason="No nominal blueprint dimension specified for checkpoint.",
-                    reaction_plan="",
-                )
-            )
-            continue
-
-        tol_pos, tol_neg, rule_source = get_tolerance_for_nominal(
-            nominal_mm=float(exp),
-            subject=subject,
-            pack_data=pack_data,
-            checkpoint_id=cid,
-            variant=context.variant,
-        )
-
-        tol_display = f"+{tol_pos:.1f}/-{tol_neg:.1f} mm" if tol_neg != tol_pos else f"±{tol_pos:.1f} mm"
-
-        if det is None:
-            if ref_status in ("NEEDS_CONFIRMATION", "REVIEW"):
-                status = "REVIEW"
-                reason = f"Checkpoint {cid} specification requires engineering confirmation: {cp.get('notes', '')}"
-            else:
-                status = "NOT_EVALUATED"
-                reason = f"Skeleton branch or physical distance for {cid} could not be resolved from workpiece image."
-            results.append(
-                RuleResult(
-                    rule_id=f"MSIL-TOL-{cid}",
-                    family="msil_tolerances",
-                    name=f"MSIL Dimensional Tolerance {cid}",
-                    source_doc=rule_source,
-                    severity="CRITICAL" if ctype in ("terminal", "node_distance") else "MAJOR",
-                    status=status,
-                    mandatory=True,
-                    expected=f"{exp:.1f} mm",
-                    actual=None,
-                    tolerance=tol_display,
-                    deviation=None,
-                    reason=reason,
-                    reaction_plan=REACTION_PLAN,
-                )
-            )
-            continue
-
-        dev = round(float(det) - float(exp), 1)
-
-        # Asymmetric tolerance check:
-        # positive side cannot exceed tol_pos
-        # negative side cannot drop below -tol_neg (for branch wire, tol_neg=0, so negative deviation is defect!)
-        out_of_pos = dev > tol_pos
-        out_of_neg = dev < -tol_neg
-
-        # Negative-side guard (WI/PR/79 for clamp-to-clamp):
-        # clamp-to-clamp values on negative side below 80% of tolerance flag REVIEW
-        is_clamp_col = pack_data.get("subject_column_mapping", {}).get(subject) == "clamp_to_clamp"
-        guard_triggered = False
-        if guard_enabled and is_clamp_col and tol_neg > 0:
-            if dev < - (tol_neg * guard_ratio) and not out_of_neg:
-                guard_triggered = True
-
-        evidence = [
-            EvidenceRef(
-                name="branch_measurement",
-                value={"detected_mm": det, "nominal_mm": exp, "deviation_mm": dev},
-                source="vision_graph",
-                confidence=cp.get("confidence", 0.95),
-            )
-        ]
-
-        calib_prov = context.vision.calibration_provenance or ""
-        is_width_scaled = "width-scaled" in calib_prov
-
-        if ref_status in ("NEEDS_CONFIRMATION", "REVIEW"):
-            status = "REVIEW"
-            reason = f"Measurement {det:.1f} mm requires engineering confirmation of reference specification: {cp.get('notes', '')}"
-            reaction = REACTION_PLAN
-        elif is_width_scaled:
-            status = "REVIEW"
-            reason = (
-                f"Measurement {det:.1f} mm evaluated under unverified 'width-scaled' calibration provenance. "
-                "Width-scaled calibration produces REVIEW (never PASS or REJECT) on dimensional rules; "
-                "in-situ yellow measuring tape or verified master calibration required for disposition."
-            )
-            reaction = REACTION_PLAN
-        elif out_of_pos:
-            status = "FAIL"
-            reason = f"Measurement {det:.1f} mm exceeds upper tolerance {tol_display} (deviation: {dev:+.1f} mm)"
-            reaction = REACTION_PLAN
-        elif out_of_neg:
-            status = "FAIL"
-            reason = f"Measurement {det:.1f} mm violates lower tolerance {tol_display} (deviation: {dev:+.1f} mm, negative length not permitted)"
-            reaction = REACTION_PLAN
-        elif guard_triggered:
-            status = "REVIEW"
-            reason = (
-                f"Measurement {det:.1f} mm falls into negative-side guard region "
-                f"(deviation {dev:+.1f} mm < -{guard_ratio*100:.0f}% of tolerance {tol_display}). "
-                "Per WI/PR/79, process review is required."
-            )
-            reaction = REACTION_PLAN
-        else:
-            status = "PASS"
-            reason = f"Measurement {det:.1f} mm meets MSIL tolerance {tol_display} (deviation: {dev:+.1f} mm)"
-            reaction = ""
-
-        results.append(
-            RuleResult(
-                rule_id=f"MSIL-TOL-{cid}",
-                family="msil_tolerances",
-                name=f"MSIL Dimensional Tolerance {cid}",
-                source_doc=rule_source,
-                severity="CRITICAL" if ctype in ("terminal", "node_distance") else "MAJOR",
-                status=status,
-                mandatory=True,
-                expected=f"{exp:.1f} mm",
-                actual=f"{det:.1f} mm",
-                tolerance=tol_display,
-                deviation=f"{dev:+.1f} mm",
-                evidence_refs=evidence,
-                reason=reason,
-                reaction_plan=reaction,
-            )
-        )
-
-    return results
+    return [evaluate_dimension(context, pack_data, d) for d in dimensions.values()]

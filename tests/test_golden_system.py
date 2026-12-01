@@ -32,62 +32,30 @@ def test_golden_image_baseline_self_inspection():
     
     assert result.total_checkpoints == len(golden_reference_service.get_configuration()["checkpoints"])
     assert result.alignment_confidence >= 0.90
-    assert result.passed_count > 0
+    assert result.passed_count == 0
     assert result.overall_status in ("REVIEW", "PASS")
     assert result.marked_image_data_url.startswith("data:image/png;base64,")
 
 
-def test_controlled_measurement_deviation_fail():
-    """Test that a checkpoint whose measurement exceeds tolerance is strictly marked FAIL."""
+def test_nominal_change_cannot_generate_a_measurement():
+    """A nominal change supplies no evidence about the captured part."""
     golden_img = cv2.imread(str(golden_reference_service.golden_image_path))
     assert golden_img is not None
     
-    # Temporarily update CP-T01 to have a tight tolerance of 0.1 mm with a forced mismatch
-    original_cp = golden_reference_service.get_checkpoint("CP-T01")
-    assert original_cp is not None
-    
-    try:
-        golden_reference_service.update_checkpoint("CP-T01", {
-            "expected_value": 999.0, # Gross mismatch with detected value (~140 mm)
-            "tolerance": 5.0,
-            "status": "CONFIRMED"
-        })
-        
-        result = golden_inspection_service.inspect_image(golden_img)
-        t01_res = next(r for r in result.results if r.checkpoint_id == "CP-T01")
-        
-        assert t01_res.status == "FAIL", f"Expected FAIL for out-of-spec CP-T01, got {t01_res.status}"
-        assert result.failed_count >= 1
-        assert result.overall_status == "FAIL"
-    finally:
-        # Restore original
-        golden_reference_service.update_checkpoint("CP-T01", original_cp)
-
-
-def test_controlled_measurement_within_tolerance_pass():
-    """Test that a confirmed checkpoint within tolerance passes."""
-    golden_img = cv2.imread(str(golden_reference_service.golden_image_path))
-    assert golden_img is not None
-    
-    result = golden_inspection_service.inspect_image(golden_img)
-    t01_res = next(r for r in result.results if r.checkpoint_id == "CP-T01")
-    
-    assert t01_res.status == "PASS"
-    assert t01_res.deviation is not None
-    assert abs(t01_res.deviation) <= t01_res.tolerance
+    config = golden_reference_service.get_inspection_configuration()
+    config["checkpoints"][0]["expected_value"] = 999.0
+    result = golden_inspection_service.inspect_image(golden_img, config=config)
+    assert result.results[0].expected_value == 999.0
+    assert result.results[0].detected_value is None
+    assert result.results[0].status == "REVIEW"
 
 
 def test_missing_component_detection():
-    """Test that a blank white inspection table image detects missing wire harness components."""
-    blank_img = np.full((1024, 459, 3), 250, dtype=np.uint8)
-    
-    result = golden_inspection_service.inspect_image(blank_img)
-    
-    # Components should not be detected on a blank image
-    assert result.failed_count > 0
-    assert result.overall_status == "FAIL"
-    failed_items = [r for r in result.results if r.status == "FAIL"]
-    assert any("not detected" in r.message.lower() for r in failed_items)
+    blank = np.full((1024,459,3),250,dtype=np.uint8)
+    result = golden_inspection_service.inspect_image(blank)
+    assert result.overall_status == "REVIEW"
+    assert result.failed_count == result.passed_count == 0
+    assert all(r.detected_value is None for r in result.results)
 
 
 def test_report_export_format():

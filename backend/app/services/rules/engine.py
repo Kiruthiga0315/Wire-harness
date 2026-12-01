@@ -1,333 +1,468 @@
 from __future__ import annotations
 
+from collections import Counter
+from copy import deepcopy
 from datetime import UTC, datetime
 import hashlib
+import json
 import logging
-from typing import Any
 import uuid
 
-import cv2
-import numpy as np
-from numpy.typing import NDArray
+from pydantic import ValidationError
 
 from app.services.calibration_service import resolve_calibration
 from app.services.golden_inspection_service import golden_inspection_service
 from app.services.golden_reference_service import golden_reference_service
-from app.services.rules.families.gates import evaluate_pre_gates
-from app.services.rules.loader import rule_pack_loader
+from app.services.rules.families.gates import evaluate_image_quality, evaluate_pre_gates
+from app.services.rules.families.taping import stage_requirements
+from app.services.rules.families.visual_wi79 import WI79_IDENTITY
+from app.services.rules.loader import RulePackLoader, rule_pack_loader
 from app.services.rules.registry import rule_registry
 from app.services.rules.schemas import (
     HarnessVerdict,
-    HarnessVerdictType,
     InspectionContext,
     OperatorInput,
     RuleResult,
     VisionEvidence,
 )
+from app.services.rules.specification import FactorySpecification
+from app.services.rules.validation import physical_calibration
 
 logger = logging.getLogger(__name__)
-
-REACTION_PLAN_SEGREGATE = (
-    "Pink tag + Red tape, segregate, inform supervisor/line leader; "
-    "no rework at visual-inspection stage; record NG details"
+FAMILIES = (
+    "msil_tolerances",
+    "taping_standard",
+    "visual_inspection_wi79",
+    "final_assembly_frm19",
+    "ptdb_yh200502",
 )
+REVIEW_ACTION = "Record the finding and request supervisor review."
+DEFECT_ACTION = "Identify and segregate the harness. Record findings and inform the supervisor. Follow the applicable tagging and authorized reinspection instructions."
+
+
+def issue(rule_id, reason, family="pre_gates", status="REVIEW"):
+    return RuleResult(
+        rule_id=rule_id,
+        family=family,
+        name=rule_id,
+        source_doc="Inspection evidence inventory",
+        severity="MAJOR",
+        mandatory=True,
+        status=status,
+        reason=reason,
+        reaction_plan=REVIEW_ACTION,
+    )
+
+
+def feature_text(vision, key):
+    value = vision.features.get(key)
+    return value if isinstance(value, str) else None
+
+
+def expected_ids(family, context, pack):
+    spec = context.specification
+    if family == "msil_tolerances":
+        ids = {cp["checkpoint_id"] for cp in context.vision.checkpoints}
+        if spec:
+            ids.update(d.checkpoint_id for d in spec.dimensions)
+        return {f"MSIL-TOL-{cid}" for cid in ids}
+    if family == "taping_standard":
+        if spec and spec.tape_stages:
+            return {
+                rid
+                for stage in spec.tape_stages
+                for rid, _, _ in stage_requirements(stage)
+            }
+        return {"TAPE-STAGE-MAPPING"}
+    if family == "final_assembly_frm19":
+        return {item["id"] for item in pack["check_items"]} | {
+            "FRM19-PART-MATCH",
+            "FRM19-SERIAL-RECONCILIATION",
+        }
+    if family == "visual_inspection_wi79":
+        return {r["rule_id"] for r in pack["rules"]} | (
+            {r.rule_id for r in spec.visual_checks} if spec else set()
+        )
+    if family == "ptdb_yh200502":
+        return {r["rule_id"] for r in pack["concerns"]}
+    raise ValueError(f"Unknown rule family: {family}")
+
+
+def applicability(family, context, inventory):
+    spec = context.specification
+    if not (
+        spec and spec.approved and spec.part_no == context.part_no
+        and spec.variant == context.variant
+    ):
+        return {}
+    if family == "ptdb_yh200502" and context.part_no != "YH200502":
+        return dict.fromkeys(inventory, "PTDB YH200502 applies only to that part")
+    if family == "visual_inspection_wi79":
+        return {
+            check.rule_id: f"Excluded by {check.source} ({spec.drawing_revision})"
+            for check in spec.visual_checks
+            if check.confirmed and not check.applicable
+            and check.rule_id not in WI79_IDENTITY
+        }
+    return {}
+
+
+# Installed software baseline, independently loaded from the evaluator input.
+# This establishes software inventory integrity for fixtures, not factory release.
+_inventory_loader = RulePackLoader(expected_hashes={
+    "final_assembly_frm19": "634f973c8a809cfc0078dd2fb3ae0b0ba705d1e94d676ec7840c35a4f06d8e59",
+    "msil_tolerances": "c60e8ccc02a7d7d206ba6cd604fd05c29a9ebf5894f564238054f0c769684e6e",
+    "ptdb_yh200502": "ad8d2795b556d288fcffdb47728fe6e13aa0961fbb55f664e2c1f3d339a86c46",
+    "taping_standard": "ffaf1a1439f53245949ea745db081ef3f577d635f933217cacab15c104cb995e",
+    "visual_inspection_wi79": "676b35bba0c27db43777c36aa709699dbe9072d22cd277bfae748408a977b729",
+})
 
 
 class RuleEngine:
-    """Deterministic, explainable rule-based ACCEPT / REJECT / HOLD engine for wire harness inspection."""
-
-    def __init__(self) -> None:
+    def __init__(self, *, acquisition_provider=None):
+        # A commissioned adapter must authenticate each capture before supplying evidence.
+        self.acquisition_provider = acquisition_provider
         self.loader = rule_pack_loader
         self.registry = rule_registry
 
     def evaluate_context(self, context: InspectionContext) -> HarnessVerdict:
-        """Evaluates an already constructed InspectionContext across all active rule families.
-
-        Deterministic, fast, and does not perform vision IO or feature extraction.
-        """
-        verdict_id = str(uuid.uuid4())
-        timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        all_results: list[RuleResult] = []
-
-        # 1. Pre-gate evaluation
-        msil_pack = self.loader.get_pack("msil_tolerances") or {}
-        min_align = float(msil_pack.get("quality_gates", {}).get("min_alignment_confidence", 0.85))
-
-        pre_gate_results = evaluate_pre_gates(
-            image=None,
-            calibrated=context.vision.calibrated,
-            pixels_per_mm=context.vision.pixels_per_mm,
-            alignment_confidence=context.vision.alignment_confidence,
-            min_alignment=min_align,
-            variant_selected=context.variant or context.part_no,
-            image_quality=context.vision.image_quality,
-        )
-        # If image quality metrics were pre-computed in context:
-        if context.vision.image_quality.failure_reasons:
-            for r in pre_gate_results:
-                if r.rule_id == "GATE-IMAGE-QUALITY":
-                    r.status = "REVIEW"
-                    r.reason = f"Image quality gate failed: {'; '.join(context.vision.image_quality.failure_reasons)}. Re-capture required."
-                    r.reaction_plan = REACTION_PLAN_SEGREGATE
-
-        gate_failed = [r for r in pre_gate_results if r.status != "PASS"]
-        if gate_failed:
-            # Per factory specification (Step 3F): Pre-gate failure yields HOLD with re-capture reason
-            all_results.extend(pre_gate_results)
-            verdict, summary, reasons = self.aggregate_disposition(all_results)
+        inspection_id = str(uuid.uuid4())
+        try:
+            context = InspectionContext.model_validate(context.model_dump(warnings=False), strict=True)
+        except (ValidationError, TypeError, ValueError, OverflowError) as exc:
+            logger.warning("Invalid inspection context: %s", type(exc).__name__)
+            rows = [issue("GATE-CONTEXT", "Final inspection context failed schema validation")]
+            verdict, summary, reasons = self.aggregate_disposition(rows)
             return HarnessVerdict(
-                verdict_id=verdict_id,
-                timestamp=timestamp,
-                verdict="HOLD",
-                variant=context.variant,
-                part_no=context.part_no,
-                rule_pack_version="1.0.0",
-                calibration_provenance=context.vision.calibration_provenance,
-                image_hash=context.image_hash,
+                verdict_id=inspection_id,
+                timestamp=datetime.now(UTC).isoformat(),
+                verdict=verdict,
+                variant=context.variant if isinstance(context.variant, str) else "",
+                part_no=context.part_no if isinstance(context.part_no, str) else "",
+                reasons=reasons,
                 summary=summary,
-                reasons=[f"HOLD [{r.rule_id}] ({r.status}): {r.reason}" for r in gate_failed],
-                rule_results=all_results,
-                reaction_plan=REACTION_PLAN_SEGREGATE,
+                rule_results=rows,
+                reaction_plan=REVIEW_ACTION,
             )
-
-        all_results.extend(pre_gate_results)
-
-        # 2. Evaluate all registered rule packs
-        packs = self.loader.load_all_packs()
-        pack_version = packs.get("msil_tolerances", {}).get("version", "1.0.0")
-
-        for family_name in ["msil_tolerances", "taping_standard", "visual_inspection_wi79", "final_assembly_frm19", "ptdb_yh200502"]:
-            evaluator = self.registry.get(family_name)
-            if not evaluator:
-                logger.warning("No evaluator registered for rule family '%s'", family_name)
-                continue
-
-            pack_data = packs.get(family_name, {})
-            try:
-                family_results = evaluator(context, pack_data)
-                all_results.extend(family_results)
-            except Exception as exc:
-                logger.exception("Error evaluating rule family '%s': %s", family_name, exc)
-                all_results.append(
-                    RuleResult(
-                        rule_id=f"ERR-{family_name.upper()}",
-                        family=family_name,
-                        name=f"Rule Family Execution: {family_name}",
-                        source_doc="Rule Engine Internal",
-                        severity="CRITICAL",
-                        status="NOT_EVALUATED",
-                        mandatory=True,
-                        reason=f"Engine error evaluating family: {exc}",
-                        reaction_plan=REACTION_PLAN_SEGREGATE,
-                    )
+        vision = context.vision
+        spec = context.specification
+        versions = {}
+        pack_snapshot = {}
+        results = evaluate_pre_gates(
+            image_quality=vision.image_quality,
+            calibrated=physical_calibration(vision),
+            pixels_per_mm=vision.pixels_per_mm,
+            alignment_confidence=vision.alignment_confidence,
+            variant_selected=context.variant,
+        )
+        if not (
+            spec
+            and spec.approved
+            and spec.part_no == context.part_no
+            and spec.variant == context.variant
+            and spec.dimensions
+            and context.reference_verified
+        ):
+            results.append(
+                issue(
+                    "GATE-REFERENCE",
+                    "Approved product registry, drawing revision or reference image binding is missing.",
                 )
-
-        # 3. Aggregate results and determine verdict
-        verdict, summary, reasons = self.aggregate_disposition(all_results)
-
-        reaction = REACTION_PLAN_SEGREGATE if verdict in ("REJECT", "HOLD") else ""
-
+            )
+        checkpoint_ids = [checkpoint.get("checkpoint_id") for checkpoint in vision.checkpoints]
+        if (
+            any(not isinstance(cid, str) or not cid.strip() for cid in checkpoint_ids)
+            or len(checkpoint_ids) != len(set(checkpoint_ids))
+        ):
+            results.append(issue("GATE-INVENTORY", "Invalid or duplicate reference checkpoint IDs"))
+        if not context.acquisition_verified or context.acquisition_issue:
+            results.append(
+                issue(
+                    "GATE-ACQUISITION",
+                    context.acquisition_issue
+                    or "Validated visibility, coverage, alignment and occlusion evidence required. Verify setup and recapture.",
+                )
+            )
+        if context.execution_mode != "inspection":
+            results.append(
+                issue(
+                    "GATE-MODE",
+                    "Demonstration or shared preview image requires a dedicated inspection capture.",
+                )
+            )
+        if not context.operator_verified:
+            results.append(
+                issue("GATE-OPERATOR", "Authorized manual verification is outstanding.")
+            )
+        seen = {row.rule_id for row in results}
+        for family in FAMILIES:
+            expected = set()
+            try:
+                authority = _inventory_loader.get_pack(family)
+                inventory = expected_ids(family, context, authority)
+                optional = {"FRM19-SERIAL-RECONCILIATION"} if family == "final_assembly_frm19" else set()
+                expected = inventory - optional
+                exclusions = applicability(family, context, inventory)
+                pack = self.loader.get_pack(family)
+                if pack != authority:
+                    raise ValueError("Evaluator pack differs from installed rule baseline")
+                pack = authority
+                pack_snapshot[family] = deepcopy(pack)
+                versions[family] = pack["version"]
+                evaluator = self.registry.get(family)
+                if not evaluator:
+                    raise ValueError("Evaluator missing")
+                if not expected:
+                    raise ValueError("Required inspection inventory is empty")
+                if family == "ptdb_yh200502" and exclusions:
+                    rows = [
+                        issue(rid, reason, family, "NOT_APPLICABLE")
+                        for rid, reason in sorted(exclusions.items())
+                    ]
+                else:
+                    rows = evaluator(context, pack)
+                counts = Counter(r.rule_id for r in rows)
+                if any(n != 1 for n in counts.values()):
+                    raise ValueError("Duplicate rule results")
+                allowed = inventory | ({"FRM19-CHECK-SHEET-INPUT"} if optional else set())
+                if seen.intersection(counts) or counts.keys() - allowed:
+                    raise ValueError("Unexpected rule result identifiers")
+                for row in rows:
+                    if (
+                        row.family != family
+                        or row.status not in {"PASS", "FAIL", "REVIEW", "NOT_EVALUATED", "NOT_APPLICABLE"}
+                        or row.severity not in {"CRITICAL", "MAJOR", "MINOR", "UNCLASSIFIED"}
+                    ):
+                        raise ValueError(f"Invalid result for {row.rule_id}")
+                    if row.rule_id in expected and row.mandatory is not True:
+                        raise ValueError(f"Required result marked optional: {row.rule_id}")
+                    if (row.status == "NOT_APPLICABLE") != (row.rule_id in exclusions):
+                        raise ValueError(f"Unapproved or conflicting applicability: {row.rule_id}")
+                    if row.rule_id in exclusions:
+                        row.reason = exclusions[row.rule_id]
+                    if (
+                        family == "final_assembly_frm19"
+                        and not context.operator_verified
+                    ):
+                        row.status, row.reason = (
+                            "NOT_EVALUATED",
+                            "Authorized check-sheet verification required",
+                        )
+                    if row.status == "FAIL":
+                        row.reaction_plan = DEFECT_ACTION
+                    if hasattr(row, "dimension"):
+                        row.dimension.update(
+                            inspection_id=inspection_id,
+                            rule_result=row.status,
+                            reason=row.reason,
+                            reaction_plan=row.reaction_plan,
+                        )
+                seen.update(inventory)
+                results.extend(rows)
+                for missing in sorted(expected - counts.keys()):
+                    results.append(
+                        issue(
+                            missing,
+                            "Required checkpoint result unavailable",
+                            family,
+                            "NOT_EVALUATED",
+                        )
+                    )
+            except Exception as exc:
+                logger.exception("Unavailable inspection family %s", family)
+                results.extend(
+                    issue(rid, "Evaluator unavailable", family, "NOT_EVALUATED")
+                    for rid in sorted(expected)
+                )
+                results.append(
+                    issue(f"ERR-{family}", str(exc), family, "NOT_EVALUATED")
+                )
+        reject_ids = (
+            spec.reject_on_failure
+            if spec and spec.approved and spec.disposition_approval
+            else []
+        )
+        verdict, summary, reasons = self.aggregate_disposition(results, reject_ids)
         return HarnessVerdict(
-            verdict_id=verdict_id,
-            timestamp=timestamp,
+            verdict_id=inspection_id,
+            timestamp=datetime.now(UTC).isoformat(),
             verdict=verdict,
             variant=context.variant,
             part_no=context.part_no,
-            rule_pack_version=pack_version,
-            calibration_provenance=context.vision.calibration_provenance,
-            image_hash=context.image_hash,
-            rule_results=all_results,
             summary=summary,
-            reaction_plan=reaction,
             reasons=reasons,
+            rule_results=results,
+            rule_pack_version=versions.get("msil_tolerances", "unavailable"),
+            rule_pack_versions=versions,
+            rule_pack_snapshot=pack_snapshot,
+            calibration_provenance=vision.calibration_provenance,
+            image_hash=context.image_hash,
+            reference_revision=context.reference_revision,
+            drawing_revision=spec.drawing_revision if spec else None,
+            execution_mode=context.execution_mode,
+            operator_verified=context.operator_verified,
+            reference_image_hash=feature_text(vision, "reference_hash"),
+            station_procedure=feature_text(vision, "station_procedure"),
+            operator_input=context.operator,
+            reaction_plan=DEFECT_ACTION
+            if verdict == "REJECT"
+            else REVIEW_ACTION
+            if verdict == "HOLD"
+            else "",
         )
 
     def evaluate_image(
         self,
-        image: NDArray[np.uint8],
-        operator_input: OperatorInput | None = None,
-        variant: str = "YH200502",
-        part_no: str = "YH200502",
-        config: dict[str, Any] | None = None,
-        override_pixels_per_mm: float | None = None,
-    ) -> HarnessVerdict:
-        """Full pipeline: Ingest image -> Pre-gates -> Evidence extraction -> Rule packs -> Verdict."""
-        # 1. Compute Image Hash
-        image_hash = ""
-        if image is not None and hasattr(image, "tobytes"):
-            image_hash = hashlib.sha256(image.tobytes()).hexdigest()
-
-        golden_cfg = config if config is not None else golden_reference_service.get_configuration()
-
-        # 2. Extract Calibration Evidence
-        calib_info = resolve_calibration(
-            image,
-            override_pixels_per_mm=override_pixels_per_mm,
-            config=golden_cfg,
+        image,
+        operator_input=None,
+        variant="YH200502",
+        part_no="YH200502",
+        config=None,
+        override_pixels_per_mm=None,
+        execution_mode="inspection",
+    ):
+        cfg = (
+            deepcopy(config)
+            if config is not None
+            else golden_reference_service.get_inspection_configuration()
         )
-        calibrated = calib_info.calibrated
-        pixels_per_mm = calib_info.pixels_per_mm
-        calib_prov = calib_info.provenance
-
-        # 3. Execute Golden Inspection pipeline (segmentation, graph, calibration, checkpoints)
-        inspection_out = golden_inspection_service.inspect_image(
-            image,
-            override_pixels_per_mm=pixels_per_mm if calibrated else None,
-            config=golden_cfg,
+        config_hash = hashlib.sha256(
+            json.dumps(cfg, sort_keys=True, allow_nan=False).encode()
+        ).hexdigest()
+        raw_spec = cfg.get("factory_specification")
+        spec = (
+            FactorySpecification.model_validate(raw_spec)
+            if raw_spec is not None
+            else None
         )
-        align_conf = getattr(inspection_out, "alignment_confidence", 1.0)
-        
-        ref_cp_map = {c.get("checkpoint_id"): c for c in golden_cfg.get("checkpoints", [])}
-
-        # Checkpoints mapping
-        checkpoints: list[dict[str, Any]] = []
-        for cp in getattr(inspection_out, "results", []):
-            ref_meta = ref_cp_map.get(cp.checkpoint_id, {})
-            ref_status = ref_meta.get("status", cp.status)
-            effective_status = "NEEDS_CONFIRMATION" if ref_status == "NEEDS_CONFIRMATION" else cp.status
-            checkpoints.append({
-                "checkpoint_id": cp.checkpoint_id,
-                "name": cp.checkpoint_id,
-                "type": getattr(cp, "type", ""),
-                "terminal_id": getattr(cp, "terminal_id", None),
-                "node_id": getattr(cp, "node_id", None),
-                "branch_id": getattr(cp, "branch_id", None),
-                "nominal_mm": cp.expected_value,
-                "expected_mm": cp.expected_value,
-                "measured_mm": cp.detected_value,
-                "detected_value": cp.detected_value,
-                "unit": getattr(cp, "unit", "mm"),
-                "tolerance": cp.tolerance,
-                "deviation": cp.deviation,
-                "status": effective_status,
-                "source": ref_meta.get("source", "placeholder"),
-                "source_line": ref_meta.get("source_line"),
-                "placeholder": ref_meta.get("placeholder", False),
-                "notes": ref_meta.get("notes", ""),
-                "confidence": getattr(cp, "confidence", 1.0),
-                "message": getattr(cp, "message", ""),
-                "roi_bbox": getattr(cp, "roi_bbox", None),
-                "golden_coord": getattr(cp, "golden_coord", None),
-                "test_coord": getattr(cp, "test_coord", None),
-            })
-
-        # Update calibration from inspection if tape detection didn't set it
-        if not calibrated and getattr(inspection_out, "calibrated", False):
-            calibrated = True
-            pixels_per_mm = getattr(inspection_out, "pixels_per_mm", 0.0)
-            calib_prov = "width-scaled"
-
-        # Topology summary
-        top_summary = getattr(inspection_out, "topology_summary", {}) or {}
-        graph_branches = top_summary.get("branches", [])
-        graph_nodes = top_summary.get("nodes", [])
-
-        # Color tapes & sticker data
-        color_out = getattr(inspection_out, "colored_tapes", {}) or {}
-        sticker_out = getattr(inspection_out, "sticker", {}) or {}
-
-        vision_evidence = VisionEvidence(
-            calibrated=calibrated,
-            pixels_per_mm=pixels_per_mm,
-            calibration_provenance=calib_prov,
-            alignment_confidence=align_conf,
-            checkpoints=checkpoints,
-            graph_branches=graph_branches if isinstance(graph_branches, list) else [],
-            graph_nodes=graph_nodes if isinstance(graph_nodes, list) else [],
-            colored_tapes=color_out if isinstance(color_out, dict) else {},
-            sticker_data=sticker_out if isinstance(sticker_out, dict) else {},
-            features={},
+        if (part_no, variant) != (
+            (spec.part_no, spec.variant) if spec else ("YH200502", "YH200502")
+        ):
+            raise ValueError(
+                "Part number or variant does not match selected configuration"
+            )
+        quality = evaluate_image_quality(image)
+        scale = resolve_calibration(
+            image, override_pixels_per_mm=override_pixels_per_mm, config=cfg
         )
-
+        vision = VisionEvidence(
+            image_quality=quality,
+            calibrated=scale.calibrated,
+            pixels_per_mm=scale.pixels_per_mm,
+            calibration_provenance=scale.provenance,
+            checkpoints=cfg.get("checkpoints", []),
+        )
+        image_hash = hashlib.sha256(
+            str(image.shape).encode() + image.tobytes()
+        ).hexdigest()
         context = InspectionContext(
-            vision=vision_evidence,
+            vision=vision,
             operator=operator_input or OperatorInput(),
+            specification=spec,
             variant=variant,
             part_no=part_no,
+            execution_mode=execution_mode,
+            reference_revision=config_hash,
             image_hash=image_hash,
         )
+        try:
+            ids = [cp["checkpoint_id"] for cp in vision.checkpoints]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Duplicate reference checkpoints")
+            inspection = golden_inspection_service.inspect_image(
+                image, override_pixels_per_mm=override_pixels_per_mm, config=cfg
+            )
+            topology = inspection.topology_summary
+            vision.features["reference_hash"] = topology["reference_hash"]
+            vision.graph_nodes = topology["graph_nodes"]
+            vision.graph_branches = topology["branches"]
+            vision.sticker_data = inspection.sticker
+            vision.colored_tapes = inspection.colored_tapes
+            vision.alignment_confidence = inspection.alignment_confidence
+            context.reference_verified = bool(
+                spec and spec.reference_sha256 == topology["reference_hash"]
+            )
+            if (
+                not quality.passed
+                or not topology["graph_nodes"]
+                or not inspection.alignment_confidence
+            ):
+                context.acquisition_issue = "Acquisition, segmentation or registration failed. Check visibility and recapture."
+            if inspection.sticker.get("fields", {}).get("part_number"):
+                from app.services.rules.schemas import Observation
 
-        # 4. Evaluate context
+                context.observations["WI79-PART-NUMBER"] = Observation(
+                    state="uncertain",
+                    source="ocr",
+                    reference=image_hash,
+                    value=inspection.sticker["fields"]["part_number"],
+                )
+            if (
+                spec
+                and self.acquisition_provider is not None
+                and execution_mode == "inspection"
+                and override_pixels_per_mm is None
+                and not context.acquisition_issue
+            ):
+                authority = (
+                    spec.model_dump(), context.part_no, context.variant,
+                    context.image_hash, context.reference_revision, context.execution_mode,
+                    deepcopy(context.vision.checkpoints),
+                )
+                self.acquisition_provider(context, operator_input)
+                if authority != (
+                    context.specification.model_dump() if context.specification else None,
+                    context.part_no, context.variant, context.image_hash,
+                    context.reference_revision, context.execution_mode,
+                    context.vision.checkpoints,
+                ):
+                    context.acquisition_issue = "Provider altered controlled inspection identity"
+        except Exception as exc:
+            logger.exception("Image evidence unavailable")
+            context.acquisition_issue = (
+                f"Image evidence unavailable: {exc}. Check acquisition and reference."
+            )
         verdict = self.evaluate_context(context)
-
+        verdict.reference_configuration = cfg
         return verdict
 
     @staticmethod
-    def aggregate_disposition(
-        rule_results: list[RuleResult],
-    ) -> tuple[HarnessVerdictType, dict[str, int], list[str]]:
-        """Determines final harness disposition based on factory rule taxonomy:
-
-        - REJECT: Any CRITICAL or MAJOR rule FAIL, or any zero-tolerance failure.
-        - HOLD: If not REJECT, and ANY mandatory rule is REVIEW or NOT_EVALUATED,
-          or any pre-gate failed.
-        - ACCEPT: Only when ALL mandatory rules PASS. ACCEPT is never a default.
-        """
-        summary: dict[str, int] = {
-            "PASS": 0,
-            "FAIL": 0,
-            "REVIEW": 0,
-            "NOT_EVALUATED": 0,
-            "WAIVED": 0,
-            "TOTAL": len(rule_results),
-            "CRITICAL_FAIL": 0,
-            "MAJOR_FAIL": 0,
-            "MINOR_FAIL": 0,
+    def aggregate_disposition(rule_results, reject_ids=()):
+        summary = {
+            s: 0
+            for s in (
+                "PASS",
+                "FAIL",
+                "REVIEW",
+                "NOT_EVALUATED",
+                "NOT_APPLICABLE",
+                "CRITICAL_FAIL",
+                "MAJOR_FAIL",
+                "MINOR_FAIL",
+                "UNCLASSIFIED_FAIL",
+            )
         }
-        reasons: list[str] = []
-
-        has_reject = False
-        has_hold = False
-
+        summary["TOTAL"] = len(rule_results)
+        reasons = []
+        reject = False
+        gate_failed = False
         for r in rule_results:
-            st = r.status
-            if st in summary:
-                summary[st] += 1
-            else:
-                summary["NOT_EVALUATED"] += 1
-
-            if st == "FAIL":
-                if r.severity == "CRITICAL":
-                    summary["CRITICAL_FAIL"] += 1
-                elif r.severity == "MAJOR":
-                    summary["MAJOR_FAIL"] += 1
-                elif r.severity == "MINOR":
-                    summary["MINOR_FAIL"] += 1
-
-                # Pre-gates failure yields HOLD (re-capture required), not REJECT
-                if r.family == "pre_gates":
-                    has_hold = True
-                    reasons.append(f"HOLD [{r.rule_id}] (PRE-GATE): {r.reason}")
-                # Rejection triggers on product quality defects:
-                elif r.severity in ("CRITICAL", "MAJOR") or getattr(r, "zero_tolerance", False):
-                    has_reject = True
-                    reasons.append(f"REJECT [{r.rule_id}] ({r.severity}): {r.reason}")
-                else:
-                    # Minor FAIL prompts review / hold if mandatory
-                    if r.mandatory:
-                        has_hold = True
-                        reasons.append(f"HOLD [{r.rule_id}] (MINOR FAIL): {r.reason}")
-
-            elif st in ("REVIEW", "NOT_EVALUATED"):
-                if r.mandatory:
-                    has_hold = True
-                    reasons.append(f"HOLD [{r.rule_id}] ({st}): {r.reason}")
-
-        if has_reject:
-            final_verdict: HarnessVerdictType = "REJECT"
-        elif has_hold:
-            final_verdict = "HOLD"
-        else:
-            # ACCEPT only if there are rule results and all mandatory passed
-            mandatory_results = [r for r in rule_results if r.mandatory]
-            if mandatory_results and all(r.status == "PASS" for r in mandatory_results):
-                final_verdict = "ACCEPT"
-                reasons.append("All mandatory quality inspection criteria satisfied.")
-            else:
-                final_verdict = "HOLD"
-                reasons.append("Inspection criteria incomplete or zero mandatory rules evaluated.")
-
-        return final_verdict, summary, reasons
+            summary[r.status] += 1
+            if r.status == "FAIL":
+                summary[f"{r.severity}_FAIL"] += 1
+                reject |= r.rule_id in reject_ids
+            if r.status == "FAIL" or (
+                r.mandatory and r.status in ("REVIEW", "NOT_EVALUATED")
+            ):
+                gate_failed |= r.family == "pre_gates" or r.rule_id.startswith("ERR-")
+                reasons.append(f"{r.rule_id} ({r.status}): {r.reason}")
+        if not any(r.mandatory and r.status != "NOT_APPLICABLE" for r in rule_results):
+            reasons.append("Mandatory inventory is empty")
+        if reject and not gate_failed:
+            return "REJECT", summary, reasons
+        if reasons:
+            return "HOLD", summary, reasons
+        return "ACCEPT", summary, ["All applicable mandatory checks satisfied."]
 
 
 rule_engine = RuleEngine()

@@ -102,12 +102,12 @@ class PhysicalVerificationItem(BaseModel):
     source: str
     target: str
     type: str  # "terminal", "junction", "node_distance"
-    expected_distance_cm: float
+    expected_distance_cm: float | None
     detected_distance_cm: float | None = None
     deviation_cm: float | None = None
-    tolerance_cm: float = 1.5
-    status: str = "PASS"  # "PASS", "FAIL", "REVIEW"
-    confidence: float = 0.95
+    tolerance_cm: float | None = None
+    status: str = "REVIEW"  # "PASS", "FAIL", "REVIEW"
+    confidence: float | None = None
     message: str = ""
     test_coord: tuple[int, int] = (0, 0)
     golden_coord: tuple[int, int] = (0, 0)

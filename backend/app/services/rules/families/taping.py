@@ -1,270 +1,138 @@
-from __future__ import annotations
-
-from typing import Any
-from app.services.rules.schemas import BranchTapingInput, EvidenceRef, InspectionContext, RuleResult
-
-REACTION_PLAN = (
-    "Pink tag + Red tape, segregate, inform supervisor/line leader; "
-    "no rework at visual-inspection stage; record NG details"
+from app.services.rules.validation import (
+    MANUAL_AND_PROCESS_SOURCES, physical_calibration, qualified_observation,
+    uncertainty_bounds, valid_number,
 )
+from app.services.rules.schemas import InspectionContext, RuleResult
+
+
+def stage_requirements(stage):
+    for key, value in (
+        ("laps", stage.laps),
+        ("extension_mm", stage.extension_mm),
+        ("direction", stage.direction),
+        ("completion", stage.completion),
+    ):
+        if value is not None:
+            yield f"TAPE-{stage.stage_id}-{key}", key, value
 
 
 def evaluate_taping_standard(
-    context: InspectionContext,
-    pack_data: dict[str, Any],
+    context: InspectionContext, pack_data: dict
 ) -> list[RuleResult]:
-    results: list[RuleResult] = []
-    taping_inputs = context.operator.branch_taping
-    branch_types = pack_data.get("branch_types", {})
-
-    if not taping_inputs:
-        # Operator has not entered taping data -> NOT_EVALUATED
-        results.append(
+    spec = context.specification
+    stages = spec.tape_stages if spec else []
+    results = []
+    if not stages:
+        return [
             RuleResult(
-                rule_id="TAPING-DATA-INPUT",
+                rule_id="TAPE-STAGE-MAPPING",
                 family="taping_standard",
-                name="Branch Taping Inspection Data",
-                source_doc="BT45-02 Branch Taping Standard",
-                severity="MAJOR",
-                status="NOT_EVALUATED",
-                mandatory=True,
-                expected="Operator branch taping inputs (laps, time, defects)",
-                actual="None provided",
-                reason="Branch taping laps and cycle time data not provided. Mandatory evaluation held.",
-                reaction_plan=REACTION_PLAN,
-            )
-        )
-        return results
-
-    for item in taping_inputs:
-        bid = item.branch_id
-        btype = item.branch_type
-        type_spec = branch_types.get(btype, {})
-
-        min_laps = type_spec.get("min_laps", 19)
-        max_laps = type_spec.get("max_laps", 30)
-        allow_cross = type_spec.get("allow_cross_taping", False)
-
-        evidence = [
-            EvidenceRef(
-                name="branch_taping_record",
-                value=item.model_dump(),
-                source="operator",
+                name="Junction stage mapping",
+                source_doc=pack_data["source_doc"],
+                severity="UNCLASSIFIED",
+                status="REVIEW",
+                reason="Factory approval required for junction, branch and stage applicability.",
             )
         ]
-
-        # 1. Lap count evaluation
-        if item.laps is None:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-LAPS-{bid}",
-                    family="taping_standard",
-                    name=f"Finished Lap Count - Branch {bid} (Type {btype})",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="NOT_EVALUATED",
-                    mandatory=True,
-                    expected=f"{min_laps}-{max_laps} laps",
-                    actual=None,
-                    reason=f"Finished lap count not recorded for branch {bid}.",
-                    reaction_plan=REACTION_PLAN,
+    for stage in stages:
+        for rid, key, expected in stage_requirements(stage):
+            obs = context.observations.get(rid)
+            actual = obs.value if obs else None
+            deviation = None
+            if not (
+                stage.confirmed
+                and spec.approved
+                and spec.variant == context.variant
+                and spec.part_no == context.part_no
+            ):
+                status, reason = (
+                    "REVIEW",
+                    "Junction-stage mapping requires confirmation",
                 )
-            )
-        elif item.laps < min_laps or item.laps > max_laps:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-LAPS-{bid}",
-                    family="taping_standard",
-                    name=f"Finished Lap Count - Branch {bid} (Type {btype})",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="FAIL",
-                    mandatory=True,
-                    expected=f"{min_laps}-{max_laps} laps",
-                    actual=f"{item.laps} laps",
-                    evidence_refs=evidence,
-                    reason=f"Branch {bid} lap count {item.laps} is outside standard {min_laps}-{max_laps} laps (Rank D).",
-                    reaction_plan=REACTION_PLAN,
+            elif (
+                not obs
+                or obs.state != "confirmed"
+                or obs.source not in stage.evidence_sources
+                or not qualified_observation(
+                    obs, MANUAL_AND_PROCESS_SOURCES, context.operator_verified
                 )
-            )
-        else:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-LAPS-{bid}",
-                    family="taping_standard",
-                    name=f"Finished Lap Count - Branch {bid} (Type {btype})",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="PASS",
-                    mandatory=True,
-                    expected=f"{min_laps}-{max_laps} laps",
-                    actual=f"{item.laps} laps",
-                    evidence_refs=evidence,
-                    reason=f"Branch {bid} lap count {item.laps} conforms to Type {btype} specification ({min_laps}-{max_laps}).",
-                    reaction_plan="",
+            ):
+                status, reason = (
+                    "NOT_EVALUATED",
+                    "Approved process evidence required for this branch and stage",
                 )
-            )
-
-        # 2. Cross Taping Rule (NO cross taping except X type)
-        if item.cross_taping_present and not allow_cross:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-CROSS-{bid}",
-                    family="taping_standard",
-                    name=f"Cross Taping Prohibition - Branch {bid}",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="FAIL",
-                    mandatory=True,
-                    expected="No cross taping (permitted only on Type X)",
-                    actual="Cross taping detected/reported",
-                    evidence_refs=evidence,
-                    reason=f"Cross taping detected on branch {bid} (Type {btype}). Cross taping is strictly forbidden on non-X types.",
-                    reaction_plan=REACTION_PLAN,
-                )
-            )
-        else:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-CROSS-{bid}",
-                    family="taping_standard",
-                    name=f"Cross Taping Prohibition - Branch {bid}",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="PASS",
-                    mandatory=True,
-                    expected="No cross taping or authorized X-type",
-                    actual="Compliant",
-                    evidence_refs=evidence,
-                    reason=f"No unauthorized cross taping on branch {bid}.",
-                    reaction_plan="",
-                )
-            )
-
-        # 3. Excess or Loose Taping (Defects at any location not allowed)
-        if item.excess_taping or item.loose_taping:
-            defect_names = []
-            if item.excess_taping:
-                defect_names.append("excess taping")
-            if item.loose_taping:
-                defect_names.append("loose taping")
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-DEFECT-{bid}",
-                    family="taping_standard",
-                    name=f"Taping Quality & Loose Tape Check - Branch {bid}",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="FAIL",
-                    mandatory=True,
-                    expected="No excess or loose taping (zero defect standard)",
-                    actual=", ".join(defect_names),
-                    evidence_refs=evidence,
-                    reason=f"Taping defect on branch {bid}: {', '.join(defect_names)}. Zero defects allowed at any location.",
-                    reaction_plan=REACTION_PLAN,
-                )
-            )
-        else:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-DEFECT-{bid}",
-                    family="taping_standard",
-                    name=f"Taping Quality & Loose Tape Check - Branch {bid}",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="CRITICAL",
-                    status="PASS",
-                    mandatory=True,
-                    expected="No excess or loose taping",
-                    actual="Zero defects",
-                    evidence_refs=evidence,
-                    reason=f"Branch {bid} taping free of excess or loose wraps.",
-                    reaction_plan="",
-                )
-            )
-
-        # 4. Cycle Time Rank Evaluation
-        if item.cycle_time_seconds is None:
-            results.append(
-                RuleResult(
-                    rule_id=f"TAPING-TIME-{bid}",
-                    family="taping_standard",
-                    name=f"Taping Cycle Time - Branch {bid}",
-                    source_doc="BT45-02 Branch Taping Standard",
-                    severity="MAJOR",
-                    status="NOT_EVALUATED",
-                    mandatory=False,
-                    expected="Cycle time <= 40s (Rank C or better)",
-                    actual=None,
-                    reason=f"Taping cycle time not recorded for branch {bid}.",
-                    reaction_plan="",
-                )
-            )
-        else:
-            t = float(item.cycle_time_seconds)
-            rank = "D"
-            if t <= 22.0:
-                rank = "S"
-            elif 23.0 <= t < 25.0:
-                rank = "GAP"
-            elif 25.0 <= t <= 30.0:
-                rank = "A"
-            elif 31.0 <= t <= 35.0:
-                rank = "B"
-            elif 36.0 <= t <= 40.0:
-                rank = "C"
+            elif key == "extension_mm":
+                if not (
+                    valid_number(actual)
+                    and actual >= 0
+                    and obs.geometry == "centreline"
+                    and context.acquisition_verified
+                    and context.reference_verified
+                    and physical_calibration(context.vision)
+                ):
+                    status, reason = (
+                        "NOT_EVALUATED",
+                        "Calibrated node-to-tape path measurement required",
+                    )
+                else:
+                    deviation = actual - expected
+                    if stage.extension_tolerances is None:
+                        status, reason = (
+                            "REVIEW",
+                            "Tape extension variation requires engineering confirmation",
+                        )
+                    else:
+                        neg, pos = stage.extension_tolerances
+                        low, high = expected - neg, expected + pos
+                        interval = uncertainty_bounds(actual, obs.uncertainty_mm)
+                        if interval is None or not (
+                            valid_number(deviation) and valid_number(low) and
+                            valid_number(high) and low <= high
+                        ):
+                            status = "REVIEW"
+                        elif interval[1] < low or interval[0] > high:
+                            status = "FAIL"
+                        elif low <= interval[0] and interval[1] <= high:
+                            status = "PASS"
+                        else:
+                            status = "REVIEW"
+                        reason = "Evaluated calibrated branch-side extension against approved stage limits"
+            elif key == "laps" and type(actual) is int and actual >= 0:
+                status = "PASS" if expected[0] <= actual <= expected[1] else "FAIL"
+                reason = "Compared observed lap count with confirmed stage interval"
+            elif (
+                key in ("direction", "completion")
+                and isinstance(actual, str)
+                and actual
+            ):
+                status = "PASS" if actual == expected else "FAIL"
+                reason = "Compared process observation with confirmed stage instruction"
             else:
-                rank = "D"
-
-            if rank == "GAP":
-                results.append(
-                    RuleResult(
-                        rule_id=f"TAPING-TIME-{bid}",
-                        family="taping_standard",
-                        name=f"Taping Cycle Time - Branch {bid}",
-                        source_doc="BT45-02 Branch Taping Standard",
-                        severity="MAJOR",
-                        status="REVIEW",
-                        mandatory=True,
-                        expected="Cycle time <= 40s",
-                        actual=f"{t:.1f}s (23-24s transition gap)",
-                        evidence_refs=evidence,
-                        reason=f"Branch {bid} cycle time {t:.1f}s falls into the 23-24s rank gap. Supervisory review required.",
-                        reaction_plan=REACTION_PLAN,
-                    )
+                status, reason = (
+                    "NOT_EVALUATED",
+                    "Stage observation is missing or invalid",
                 )
-            elif rank == "D":
-                results.append(
-                    RuleResult(
-                        rule_id=f"TAPING-TIME-{bid}",
-                        family="taping_standard",
-                        name=f"Taping Cycle Time - Branch {bid}",
-                        source_doc="BT45-02 Branch Taping Standard",
-                        severity="MAJOR",
-                        status="FAIL",
-                        mandatory=True,
-                        expected="Rank S/A/B/C (<= 40s)",
-                        actual=f"{t:.1f}s (Rank D)",
-                        evidence_refs=evidence,
-                        reason=f"Branch {bid} cycle time {t:.1f}s corresponds to Rank D (>= 41s). Exceeds allowable taping takt.",
-                        reaction_plan=REACTION_PLAN,
-                    )
+            results.append(
+                RuleResult(
+                    rule_id=rid,
+                    family="taping_standard",
+                    name=f"{stage.junction} / {stage.branch} / {stage.stage} / {key}",
+                    source_doc=stage.source,
+                    severity="UNCLASSIFIED",
+                    status=status,
+                    expected=expected,
+                    actual=actual,
+                    deviation=deviation,
+                    reason=reason,
+                    evidence_reference=obs.reference if obs else None,
+                    **(
+                        {"measurement_uncertainty": obs.uncertainty_mm
+                         if obs and valid_number(obs.uncertainty_mm) else None}
+                        if key == "extension_mm" else {}
+                    ),
+                    reaction_plan=""
+                    if status == "PASS"
+                    else "Record stage evidence for review.",
                 )
-            else:
-                results.append(
-                    RuleResult(
-                        rule_id=f"TAPING-TIME-{bid}",
-                        family="taping_standard",
-                        name=f"Taping Cycle Time - Branch {bid}",
-                        source_doc="BT45-02 Branch Taping Standard",
-                        severity="MAJOR",
-                        status="PASS",
-                        mandatory=True,
-                        expected="Rank S/A/B/C (<= 40s)",
-                        actual=f"{t:.1f}s (Rank {rank})",
-                        evidence_refs=evidence,
-                        reason=f"Branch {bid} cycle time {t:.1f}s achieves Rank {rank}.",
-                        reaction_plan="",
-                    )
-                )
-
+            )
     return results

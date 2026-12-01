@@ -1,4 +1,4 @@
-version: "1.0.0"
+version: "2.0.0"
 pack_id: "visual_inspection_wi79"
 name: "Visual Inspection Process Standard"
 source_doc: "WI/PR/79 rev 08 (Process 19)"
@@ -40,11 +40,11 @@ rules:
     description: "Dummy seals present and correctly seated in unpopulated connector cavities"
 
   - rule_id: "WI79-TBO-CHECK"
-    name: "Terminal Back Out (TBO) check"
+    name: "TBO check"
     severity: "CRITICAL"
     mandatory: true
     zero_tolerance: true
-    description: "No terminal pushed back; all terminal secondary locks fully engaged"
+    description: "Verify TBO using the approved factory procedure"
 
   - rule_id: "WI79-BRANCH-SIZES"
     name: "Branch wire & conduit bundle sizes"
@@ -101,3 +101,27 @@ rules:
     mandatory: true
     zero_tolerance: true
     description: "No component, grommet, clip, lock, or wire missing anywhere on workpiece"
+
+  - rule_id: WI79-VARIANT
+    name: Product variant
+    mandatory: true
+
+  - rule_id: WI79-PART-NAME
+    name: Part name where applicable
+    mandatory: true
+
+  - rule_id: WI79-JOB-SETUP
+    name: First product and job setup
+    mandatory: true
+
+  - rule_id: WI79-BRANCH-ARRANGEMENT
+    name: Branch arrangement
+    mandatory: true
+
+  - rule_id: WI79-PROTECTORS
+    name: Protector presence
+    mandatory: true
+
+  - rule_id: WI79-CONNECTORS
+    name: Correct connectors
+    mandatory: true

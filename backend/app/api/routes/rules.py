@@ -6,9 +6,10 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import cv2
+from uuid import UUID
+from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-import numpy as np
+
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -16,13 +17,12 @@ from app.core.database import get_db
 from app.core.settings import get_settings
 from app.models.rule_verdict import RuleVerdictRecord
 from app.services.active_image_service import active_image_service
-from app.services.cloud_io import decode_uploaded_image
+from app.services.cloud_io import MAX_UPLOAD_BYTES, decode_uploaded_image
 from app.services.golden_reference_service import golden_reference_service
 from app.services.rules.engine import rule_engine
 from app.services.rules.loader import rule_pack_loader
 from app.services.rules.schemas import (
     HarnessVerdict,
-    InspectionContext,
     OperatorInput,
 )
 
@@ -38,16 +38,9 @@ def _results_dir() -> Path:
 
 
 def _persist_verdict(verdict: HarnessVerdict, operator_input: OperatorInput | None, db: Session) -> None:
-    """Persists verdict to both SQLite database and filesystem JSON snapshot."""
-    # 1. Save JSON snapshot
-    try:
-        results_path = _results_dir() / f"{verdict.verdict_id}.json"
-        with open(results_path, "w", encoding="utf-8") as f:
-            json.dump(verdict.model_dump(), f, indent=2)
-    except Exception as exc:
-        logger.warning("Failed to save inspection verdict JSON snapshot: %s", exc)
-
-    # 2. Persist to DB table rule_verdicts
+    """Commit the complete audit snapshot and search index in one DB transaction."""
+    snapshot = verdict.model_dump()
+    snapshot["persistence_status"] = "saved"
     try:
         record = RuleVerdictRecord(
             verdict_id=verdict.verdict_id,
@@ -63,24 +56,41 @@ def _persist_verdict(verdict: HarnessVerdict, operator_input: OperatorInput | No
             review_count=verdict.summary.get("REVIEW", 0),
             not_evaluated_count=verdict.summary.get("NOT_EVALUATED", 0),
             reaction_plan=verdict.reaction_plan,
-            results_json=[r.model_dump() for r in verdict.rule_results],
+            results_json=snapshot,
             summary_json=verdict.summary,
             reasons_json=verdict.reasons,
             operator_input_json=operator_input.model_dump() if operator_input else {},
         )
         db.add(record)
         db.commit()
+        verdict.persistence_status = "saved"
     except Exception as exc:
         db.rollback()
-        logger.exception("Failed to persist RuleVerdictRecord to database: %s", exc)
+        logger.exception("Failed to persist rule inspection")
+        verdict.persistence_status = "failed"
+        raise HTTPException(503, detail={"message": "Inspection audit could not be saved", "inspection": verdict.model_dump()}) from exc
 
 
 class RuleEvaluationRequest(BaseModel):
     variant: str = "YH200502"
     part_no: str = "YH200502"
     use_active_image: bool = True
-    image_base64: str | None = None
+    config_name: Literal["active", "confirmed"] = "active"
+    drawing_revision: str | None = None
+    image_base64: str | None = Field(None, max_length=4*((MAX_UPLOAD_BYTES+2)//3))
     operator_input: OperatorInput | None = None
+
+
+def _evaluate(db, image, variant, part_no, operator, name, revision, override=None, mode="inspection"):
+    try:
+        cfg = golden_reference_service.get_inspection_configuration(name)
+        if revision and revision != (cfg.get("factory_specification") or {}).get("drawing_revision"):
+            raise ValueError("Drawing revision does not match selected configuration")
+        verdict = rule_engine.evaluate_image(image, operator, variant, part_no, cfg, override, mode)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise HTTPException(422, detail=f"Invalid inspection configuration: {exc}") from exc
+    _persist_verdict(verdict, verdict.operator_input, db)
+    return verdict
 
 
 @router.post("/evaluate", response_model=HarnessVerdict)
@@ -90,13 +100,15 @@ def evaluate_rules(
 ) -> HarnessVerdict:
     """Deterministic evaluation of harness quality rules against vision evidence and operator inputs."""
     # 1. Acquire Image
-    if request.image_base64:
+    mode = "inspection"
+    if request.image_base64 is not None:
         try:
-            raw_bytes = base64.b64decode(request.image_base64)
+            raw_bytes = base64.b64decode(request.image_base64, validate=True)
+            suffix = "jpg" if raw_bytes.startswith(b"\xff\xd8") else "bmp" if raw_bytes.startswith(b"BM") else "png"
             bgr_image = decode_uploaded_image(
                 raw_bytes,
-                filename="uploaded_inspection.png",
-                content_type="image/png",
+                filename=f"upload.{suffix}",
+                content_type=None,
             )
         except Exception as exc:
             raise HTTPException(
@@ -106,6 +118,7 @@ def evaluate_rules(
     elif request.use_active_image:
         try:
             active_rec = active_image_service.get_active_image()
+            mode = "demo" if active_rec.source == "demo" else "shared_preview"
             bgr_image = active_rec.bgr_image
         except Exception as exc:
             raise HTTPException(
@@ -118,18 +131,8 @@ def evaluate_rules(
             detail="Must either provide image_base64 or set use_active_image=True",
         )
 
-    # 2. Run Deterministic Rule Engine
-    verdict = rule_engine.evaluate_image(
-        image=bgr_image,
-        operator_input=request.operator_input,
-        variant=request.variant,
-        part_no=request.part_no,
-    )
-
-    # 3. Persist Verdict
-    _persist_verdict(verdict, request.operator_input, db)
-
-    return verdict
+    return _evaluate(db, bgr_image, request.variant, request.part_no, request.operator_input,
+                     request.config_name, request.drawing_revision, mode=mode)
 
 
 @router.post("/evaluate/upload", response_model=HarnessVerdict)
@@ -138,13 +141,14 @@ def evaluate_uploaded_image(
     variant: str = Form("YH200502"),
     part_no: str = Form("YH200502"),
     operator_inputs_json: str | None = Form(None),
-    config_name: str | None = Form(None),
-    override_pixels_per_mm: float | None = Form(None),
+    config_name: Literal["active", "confirmed"] = Form("active"),
+    drawing_revision: str | None = Form(None),
+    override_pixels_per_mm: float | None = Form(None, gt=0, allow_inf_nan=False),
     db: Session = Depends(get_db),
 ) -> HarnessVerdict:
     """Evaluate an uploaded image file with optional JSON-encoded operator inputs."""
     try:
-        content = file.file.read()
+        content = file.file.read(MAX_UPLOAD_BYTES + 1)
         bgr_image = decode_uploaded_image(
             content,
             filename=file.filename or "upload.png",
@@ -167,21 +171,7 @@ def evaluate_uploaded_image(
                 detail=f"Malformed operator_inputs_json: {exc}",
             ) from exc
 
-    cfg = None
-    if config_name == "confirmed":
-        cfg = golden_reference_service.get_confirmed_configuration()
-
-    verdict = rule_engine.evaluate_image(
-        image=bgr_image,
-        operator_input=op_input,
-        variant=variant,
-        part_no=part_no,
-        config=cfg,
-        override_pixels_per_mm=override_pixels_per_mm,
-    )
-
-    _persist_verdict(verdict, op_input, db)
-    return verdict
+    return _evaluate(db, bgr_image, variant, part_no, op_input, config_name, drawing_revision, override_pixels_per_mm)
 
 
 @router.get("/pack")
@@ -204,13 +194,16 @@ def get_rule_packs(
 
 @router.get("/verdicts/{verdict_id}", response_model=dict[str, Any])
 def get_verdict_by_id(
-    verdict_id: str,
+    verdict_id: UUID,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Retrieve historical rule inspection verdict by ID."""
+    verdict_id = str(verdict_id)
     # Check DB first
     record = db.query(RuleVerdictRecord).filter_by(verdict_id=verdict_id).first()
     if record:
+        if isinstance(record.results_json, dict) and "rule_results" in record.results_json:
+            return record.results_json
         return {
             "verdict_id": record.verdict_id,
             "timestamp": record.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC"),

@@ -1,3 +1,4 @@
+import { RuleEngineVerdictPanel } from '../components/RuleEngineVerdictPanel'
 import {
   Beaker,
   Binary,
@@ -276,6 +277,8 @@ export function EngineeringViewPage() {
           )
         })}
       </section>
+
+      <RuleEngineVerdictPanel />
 
       <WireColorIdentificationPanel />
 

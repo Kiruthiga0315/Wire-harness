@@ -1,5 +1,5 @@
-export type RuleSeverity = 'CRITICAL' | 'MAJOR' | 'MINOR'
-export type RuleStatus = 'PASS' | 'FAIL' | 'REVIEW' | 'NOT_EVALUATED' | 'WAIVED'
+export type RuleSeverity = 'CRITICAL' | 'MAJOR' | 'MINOR' | 'UNCLASSIFIED'
+export type RuleStatus = 'PASS' | 'FAIL' | 'REVIEW' | 'NOT_EVALUATED' | 'NOT_APPLICABLE' | 'WAIVED'
 export type HarnessVerdictType = 'ACCEPT' | 'REJECT' | 'HOLD'
 export type CheckSheetItemState = 'OK' | 'NG' | 'CORRECTED'
 export type BranchType = 'W' | 'X' | 'T' | 'Y' | 'V'
@@ -26,6 +26,22 @@ export interface RuleResult {
   actual?: unknown
   tolerance?: unknown
   deviation?: unknown
+  dimension?: {
+    checkpoint_id: string
+    measurement_category: string | null
+    nominal_mm: number | null
+    actual_mm: number | null
+    effective_lower_limit_mm: number | null
+    upper_limit_mm: number | null
+    deviation_mm: number | null
+    measurement_uncertainty: number | null
+    tolerance_source: string
+    source_revision: string | null
+    calibration_method: string
+    calibration_validity: boolean
+    evidence_status: string
+    applicable_additional_constraints: string | null
+  }
   evidence_refs: EvidenceRef[]
   reason: string
   reaction_plan?: string
@@ -80,6 +96,7 @@ export interface OperatorInput {
 }
 
 export interface HarnessVerdict {
+  persistence_status: string
   verdict_id: string
   timestamp: string
   verdict: HarnessVerdictType

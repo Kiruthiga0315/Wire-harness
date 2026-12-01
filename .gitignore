@@ -139,3 +139,6 @@ Thumbs.db
 *~
 *.sublime-workspace
 *.sublime-project
+
+# Station records contain per-capture operator and calibration evidence.
+/data/station_evidence/

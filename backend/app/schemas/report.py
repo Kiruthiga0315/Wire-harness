@@ -42,7 +42,7 @@ class InspectionReportResponse(BaseModel):
     extracted_branch_count: int = Field(ge=0)
     clustered_junction_count: int = Field(ge=0)
     terminal_count: int = Field(ge=0)
-    spine_node_count: int = 4
+    spine_node_count: int | None = None
     unresolved_segment_count: int = Field(ge=0)
     annotated_image: str
     checkpoint_results: list[MockCheckpointResult]

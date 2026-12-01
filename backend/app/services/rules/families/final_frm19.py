@@ -3,9 +3,10 @@ from __future__ import annotations
 from typing import Any
 from app.services.rules.schemas import EvidenceRef, InspectionContext, RuleResult
 
+from app.services.rules.validation import IDENTITY_SOURCES, qualified_observation
+
 REACTION_PLAN = (
-    "Pink tag + Red tape, segregate, inform supervisor/line leader; "
-    "no rework at visual-inspection stage; record NG details"
+    "Record the finding and inform the supervisor for authorized disposition."
 )
 
 
@@ -174,56 +175,45 @@ def evaluate_final_assembly_frm19(
             )
 
     # 3. Part Number Matching
-    expected_variant = (context.variant or context.part_no or "").strip().upper()
+    expected_variant = (context.part_no or "").strip().upper()
     sheet_part_no = (sheet.part_no or "").strip().upper()
 
-    part_match = True
-    mismatch_reasons = []
-
-    if expected_variant and sheet_part_no and expected_variant not in sheet_part_no and sheet_part_no not in expected_variant:
-        part_match = False
-        mismatch_reasons.append(f"Check sheet part '{sheet_part_no}' does not match variant '{expected_variant}'")
-
-    sticker_part = context.vision.sticker_data.get("part_number") or context.vision.sticker_data.get("text")
-    if sticker_part:
-        sticker_clean = str(sticker_part).strip().upper()
-        if sheet_part_no and sheet_part_no not in sticker_clean and sticker_clean not in sheet_part_no:
-            part_match = False
-            mismatch_reasons.append(f"Check sheet part '{sheet_part_no}' does not match sticker OCR '{sticker_clean}'")
-
-    if not part_match:
-        results.append(
-            RuleResult(
-                rule_id="FRM19-PART-MATCH",
-                family="final_assembly_frm19",
-                name="Check Sheet Part Number Matching",
-                source_doc=source_doc,
-                severity="CRITICAL",
-                status="FAIL",
-                mandatory=True,
-                expected=expected_variant,
-                actual=sheet_part_no,
-                evidence_refs=sheet_evidence,
-                reason=f"Check sheet part number mismatch: {'; '.join(mismatch_reasons)}.",
-                reaction_plan=REACTION_PLAN,
-            )
-        )
+    identity = context.observations.get("WI79-PART-NUMBER")
+    observed_part = (
+        identity.value.strip().upper()
+        if qualified_observation(identity, IDENTITY_SOURCES, context.operator_verified)
+        and isinstance(identity.value, str)
+        else ""
+    )
+    sticker = context.vision.sticker_data
+    diagnostic = sticker.get("part_number") or sticker.get("text")
+    diagnostic_part = diagnostic.strip().upper() if isinstance(diagnostic, str) else ""
+    if not context.operator_verified or not sheet_part_no:
+        status, reason = "NOT_EVALUATED", "Verified check sheet part number required"
+    elif observed_part and observed_part != sheet_part_no:
+        status, reason = "REVIEW", "Verified label and check sheet part numbers disagree"
+    elif sheet_part_no != expected_variant:
+        status, reason = "FAIL", "Verified check sheet part differs from the active part"
+    elif diagnostic and diagnostic_part != sheet_part_no:
+        status, reason = "REVIEW", "Unverified diagnostic OCR disagrees with the check sheet"
     else:
-        results.append(
-            RuleResult(
-                rule_id="FRM19-PART-MATCH",
-                family="final_assembly_frm19",
-                name="Check Sheet Part Number Matching",
-                source_doc=source_doc,
-                severity="CRITICAL",
-                status="PASS",
-                mandatory=True,
-                expected=expected_variant,
-                actual=sheet_part_no,
-                evidence_refs=sheet_evidence,
-                reason=f"Check sheet part number '{sheet_part_no}' matches active variant and sticker OCR.",
-            )
+        status, reason = "PASS", "Verified check sheet part matches the active part"
+
+    results.append(
+        RuleResult(
+            rule_id="FRM19-PART-MATCH",
+            family="final_assembly_frm19",
+            name="Check Sheet Part Number Matching",
+            source_doc=source_doc,
+            severity="CRITICAL",
+            status=status,
+            expected=expected_variant,
+            actual=sheet_part_no,
+            evidence_refs=sheet_evidence,
+            reason=reason,
+            reaction_plan="" if status == "PASS" else REACTION_PLAN,
         )
+    )
 
     # 4. Label Serial Reconciliation
     # Formula: (label_serial_to - label_serial_from + 1) - label_serial_scrapped == total_production_qty
