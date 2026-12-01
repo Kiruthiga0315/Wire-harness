@@ -6,14 +6,15 @@ from numpy.typing import NDArray
 
 from app.services.rules.schemas import EvidenceRef, ImageQualityMetrics, RuleResult
 
+from app.services.rules.validation import valid_number, verified_scale
+
 REACTION_PLAN_SEGREGATE = (
-    "Pink tag + Red tape, segregate, inform supervisor/line leader; "
-    "no rework at visual-inspection stage; record NG details"
+    "Record the finding and inform the supervisor for authorized disposition."
 )
 
 
 def evaluate_image_quality(image: NDArray[np.uint8]) -> ImageQualityMetrics:
-    if image is None or not hasattr(image, "shape") or image.ndim != 3:
+    if image is None or not hasattr(image, "shape") or image.ndim != 3 or image.shape[2] != 3 or not image.size:
         return ImageQualityMetrics(
             passed=False,
             failure_reasons=["Invalid or undecodable image payload"],
@@ -74,8 +75,8 @@ def evaluate_pre_gates(
     elif image_quality is not None:
         iq = image_quality
     else:
-        iq = ImageQualityMetrics(passed=True)
-    if not iq.passed:
+        iq = ImageQualityMetrics(failure_reasons=["Acquisition quality unavailable"])
+    if not iq.passed or iq.failure_reasons:
         results.append(
             RuleResult(
                 rule_id="GATE-IMAGE-QUALITY",
@@ -117,19 +118,19 @@ def evaluate_pre_gates(
                         source="vision_quality",
                     )
                 ],
-                reason="Image quality parameters (sharpness, exposure, dynamic range) meet inspection standards.",
+                reason="Acquisition metrics meet the software screening thresholds.",
                 reaction_plan="",
             )
         )
 
     # 2. Calibration Gate
-    if not calibrated or pixels_per_mm <= 0:
+    if not verified_scale(calibrated, pixels_per_mm):
         results.append(
             RuleResult(
                 rule_id="GATE-CALIBRATION",
                 family="pre_gates",
                 name="Optical Calibration Gate",
-                source_doc="Factory Optical Calibration Standard",
+                source_doc="Physical calibration record",
                 severity="CRITICAL",
                 status="REVIEW",
                 mandatory=True,
@@ -145,7 +146,7 @@ def evaluate_pre_gates(
                 rule_id="GATE-CALIBRATION",
                 family="pre_gates",
                 name="Optical Calibration Gate",
-                source_doc="Factory Optical Calibration Standard",
+                source_doc="Physical calibration record",
                 severity="CRITICAL",
                 status="PASS",
                 mandatory=True,
@@ -157,7 +158,7 @@ def evaluate_pre_gates(
         )
 
     # 3. Alignment Gate
-    if alignment_confidence < min_alignment:
+    if not valid_number(alignment_confidence) or not min_alignment <= alignment_confidence <= 1:
         results.append(
             RuleResult(
                 rule_id="GATE-ALIGNMENT",
@@ -168,8 +169,8 @@ def evaluate_pre_gates(
                 status="REVIEW",
                 mandatory=True,
                 expected=f"Alignment confidence >= {min_alignment:.2f}",
-                actual=f"{alignment_confidence:.3f}",
-                reason=f"Blueprint perspective alignment confidence ({alignment_confidence:.2f}) below threshold ({min_alignment:.2f}). Re-capture required.",
+                actual=str(alignment_confidence),
+                reason="Blueprint perspective alignment confidence is invalid or below threshold. Re-capture required.",
                 reaction_plan=REACTION_PLAN_SEGREGATE,
             )
         )

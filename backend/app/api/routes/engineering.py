@@ -339,17 +339,10 @@ def analyse_demo_harness_graph() -> HarnessGraphResponse:
                 if len(parts) >= 2:
                     src, tgt = parts[0], parts[1]
 
-            exp_cm = round(r.expected_value / 10.0, 1) if r.expected_value is not None else 0.0
+            exp_cm = round(r.expected_value / 10.0, 1) if r.expected_value is not None else None
             det_cm = round(r.detected_value / 10.0, 1) if r.detected_value is not None else None
             dev_cm = round(r.deviation / 10.0, 1) if r.deviation is not None else None
-            tol_cm = round(r.tolerance / 10.0, 1) if r.tolerance is not None else 1.5
-
-            if r.status == "PASS" and det_cm is not None:
-                msg = f"Measured physical wire length {det_cm:.1f} cm is within tolerance ±{tol_cm:.1f} cm (expected {exp_cm:.1f} cm)"
-            elif r.status == "FAIL":
-                msg = "Component not detected at expected workpiece location"
-            else:
-                msg = r.message.replace(" mm", " cm")
+            tol_cm = round(r.tolerance / 10.0, 1) if r.tolerance is not None else None
 
             physical_verifications.append(
                 PhysicalVerificationItem(
@@ -363,7 +356,7 @@ def analyse_demo_harness_graph() -> HarnessGraphResponse:
                     tolerance_cm=tol_cm,
                     status=r.status,
                     confidence=r.confidence,
-                    message=msg,
+                    message=r.message,
                     test_coord=r.test_coord,
                     golden_coord=r.golden_coord,
                 )

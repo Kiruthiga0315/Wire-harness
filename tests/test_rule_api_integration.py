@@ -24,8 +24,22 @@ from app.services.rules.schemas import (
 
 
 @pytest.fixture
-def client() -> TestClient:
-    return TestClient(app)
+def client(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.core.database import Base, get_db
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit.db'}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    def session():
+        with Session(engine) as db:
+            yield db
+    app.dependency_overrides[get_db] = session
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_db)
+        engine.dispose()
 
 
 @pytest.fixture
@@ -185,14 +199,11 @@ def generate_synthetic_workpiece(mutate_branch_too_long: bool = False) -> tuple[
     return img, png_bytes.tobytes()
 
 
-def test_evaluate_upload_confirmed_specs_accept(
+def test_selected_reference_holds_synthetic_capture(
     client: TestClient,
     full_operator_input_dict: dict,
 ) -> None:
-    """Item 3: Evaluate confirmed specs on a synthetic workpiece differing from golden image -> assert ACCEPT.
-    Asserts 0 FAIL, 0 REVIEW, 0 NOT_EVALUATED with tape-detected calibration.
-    Prints image path, size, calibration provenance, alignment confidence, and evaluated rules.
-    """
+    """The selected ten-checkpoint reference is insufficient for release."""
     img_bgr, img_bytes = generate_synthetic_workpiece(mutate_branch_too_long=False)
     h, w = img_bgr.shape[:2]
 
@@ -223,21 +234,23 @@ def test_evaluate_upload_confirmed_specs_accept(
     for r in data["rule_results"][:12]:
         print(f"  {r['rule_id']} [{r['status']}] ({r['family']}): {r['name']}")
 
-    assert data["verdict"] == "ACCEPT"
-    assert data["calibration_provenance"] == "tape-detected"
-    assert data["summary"]["FAIL"] == 0
-    assert data["summary"]["REVIEW"] == 0
-    assert data["summary"]["NOT_EVALUATED"] == 0
-    assert data["summary"]["PASS"] == 66
-    assert "All mandatory quality inspection criteria satisfied." in data["reasons"]
+    assert data["verdict"] == "HOLD"
+    assert data["calibration_provenance"] == "width-scaled"
+    dimensions = [r for r in data["rule_results"] if "dimension" in r]
+    assert len(dimensions) == 10
+    assert all(r["actual"] is None and r["status"] == "REVIEW" for r in dimensions)
+    assert data["persistence_status"] == "saved"
+    assert len(data["reference_configuration"]["checkpoints"]) == 10
+    assert data["rule_pack_snapshot"]["msil_tolerances"]["version"] == data["rule_pack_version"]
+    assert client.get("/api/rules/verdicts/"+data["verdict_id"]).json() == data
 
 
-def test_evaluate_upload_full_47_checkpoints_real_image_yields_hold(
+def test_evaluate_upload_active_checkpoints_real_image_yields_hold(
     client: TestClient,
     board_crop_path: Path,
     full_operator_input_dict: dict,
 ) -> None:
-    """Item 3: Full 47-checkpoint config on a real image yields HOLD, not ACCEPT."""
+    """Item 3: The active checkpoint configuration yields HOLD on the real test photograph."""
     img_bytes = board_crop_path.read_bytes()
     resp = client.post(
         "/api/rules/evaluate/upload",
@@ -251,7 +264,7 @@ def test_evaluate_upload_full_47_checkpoints_real_image_yields_hold(
     assert resp.status_code == 200
     data = resp.json()
 
-    print("\n--- AUDIT DIAGNOSTICS: FULL 47-CHECKPOINT REAL IMAGE INSPECTION ---")
+    print("\n--- AUDIT DIAGNOSTICS: ACTIVE CONFIGURATION REAL IMAGE INSPECTION ---")
     print(f"Image Path: {board_crop_path}")
     print(f"Calibration Provenance: {data['calibration_provenance']}")
     print(f"Verdict: {data['verdict']}")
@@ -263,11 +276,11 @@ def test_evaluate_upload_full_47_checkpoints_real_image_yields_hold(
     assert data["summary"]["REVIEW"] > 0
 
 
-def test_evaluate_upload_branch_too_long_reject(
+def test_changed_image_requires_calibrated_measurement(
     client: TestClient,
     full_operator_input_dict: dict,
 ) -> None:
-    """Item 3: Harness with one branch 30 mm too long yields REJECT."""
+    """An apparent branch change lacks verified endpoints and scale."""
     _, img_bytes = generate_synthetic_workpiece(mutate_branch_too_long=True)
 
     resp = client.post(
@@ -287,19 +300,16 @@ def test_evaluate_upload_branch_too_long_reject(
     print(f"Verdict: {data['verdict']}")
     print(f"Summary: {data['summary']}")
 
-    assert data["verdict"] == "REJECT"
-    assert data["summary"]["CRITICAL_FAIL"] >= 1
-    t01_res = next((r for r in data["rule_results"] if r["rule_id"] == "MSIL-TOL-CP-T01"), None)
-    assert t01_res is not None
-    assert t01_res["status"] == "FAIL"
-    assert "exceeds" in t01_res["reason"].lower()
+    assert data["verdict"] == "HOLD"
+    t01 = next(r for r in data["rule_results"] if r["rule_id"] == "MSIL-TOL-CP-T01")
+    assert t01["status"] == "REVIEW" and t01["actual"] is None
 
 
-def test_evaluate_upload_mutated_operator_sheet_reject(
+def test_unverified_operator_input_requires_review(
     client: TestClient,
     full_operator_input_dict: dict,
 ) -> None:
-    """Mutated operator check sheet (FRM19 item 3 set to NG) yields deterministic REJECT."""
+    """Unverified check-sheet input requires authorized disposition."""
     _, img_bytes = generate_synthetic_workpiece(mutate_branch_too_long=False)
     mutated_input = copy.deepcopy(full_operator_input_dict)
     mutated_input["check_sheet"]["checks"]["FRM19-03-NO-CKT-WRONG"]["first_piece"] = "NG"
@@ -316,10 +326,9 @@ def test_evaluate_upload_mutated_operator_sheet_reject(
     )
     assert resp_reject.status_code == 200
     data_reject = resp_reject.json()
-    assert data_reject["verdict"] == "REJECT"
-    assert data_reject["summary"]["CRITICAL_FAIL"] >= 1
-    failed_ids = [r["rule_id"] for r in data_reject["rule_results"] if r["status"] == "FAIL"]
-    assert "FRM19-03-NO-CKT-WRONG" in failed_ids
+    assert data_reject["verdict"] == "HOLD"
+    row = next(r for r in data_reject["rule_results"] if r["rule_id"] == "FRM19-03-NO-CKT-WRONG")
+    assert row["status"] == "NOT_EVALUATED"
 
 
 def test_459x1024_image_gets_hold_gate(
@@ -440,5 +449,56 @@ def test_width_scaled_calibration_produces_review_never_pass() -> None:
 
     # MUST be REVIEW, never PASS, because calibration provenance is width-scaled
     assert res.status == "REVIEW", f"Expected REVIEW, got {res.status}"
-    assert "width-scaled" in res.reason.lower()
-    assert "never pass" in res.reason.lower()
+    assert res.dimension["calibration_method"] == "width-scaled"
+    assert res.dimension["calibration_validity"] is False
+
+
+@pytest.mark.parametrize("fields", [{"variant":"UNKNOWN"}, {"part_no":"UNKNOWN"}, {"config_name":"unknown"},
+                                   {"drawing_revision":"unknown"}, {"override_pixels_per_mm":"-1"},
+                                   {"operator_inputs_json":"{"}])
+def test_invalid_submission(client, fields):
+    image = cv2.imencode(".png",np.zeros((32,32,3),np.uint8))[1].tobytes()
+    r=client.post("/api/rules/evaluate/upload",files={"file":("test.png",image,"image/png")},data=fields)
+    assert r.status_code in (400,422)
+
+
+def test_invalid_encoding(client):
+    assert client.post("/api/rules/evaluate",json={"image_base64":"!"}).status_code == 400
+    assert client.post("/api/rules/evaluate/upload",files={"file":("test.png",b"invalid","image/png")}).status_code == 400
+
+
+def test_concurrent_blank_captures(client):
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    def evaluate(value):
+        image=cv2.imencode(".png",np.full((220,240,3),value,np.uint8))[1].tobytes()
+        response=client.post("/api/rules/evaluate",json={"image_base64":base64.b64encode(image).decode()})
+        assert response.status_code==200
+        return response.json()
+    with ThreadPoolExecutor(2) as pool:
+        a,b=pool.map(evaluate,[0,255])
+    assert a["verdict_id"]!=b["verdict_id"] and a["image_hash"]!=b["image_hash"]
+    for row in (a,b):
+        assert row["verdict"]=="HOLD"
+        assert next(r for r in row["rule_results"] if r["rule_id"]=="GATE-IMAGE-QUALITY")["status"]=="REVIEW"
+        assert client.get("/api/rules/verdicts/"+row["verdict_id"]).json()==row
+
+
+def test_persistence_failure(client,monkeypatch):
+    from sqlalchemy.orm import Session
+    import base64
+    def fail(self):
+        raise RuntimeError("Injected storage fault")
+    monkeypatch.setattr(Session,"commit",fail)
+    image=cv2.imencode(".png",np.zeros((32,32,3),np.uint8))[1].tobytes()
+    r=client.post("/api/rules/evaluate",json={"image_base64":base64.b64encode(image).decode()})
+    assert r.status_code==503
+    assert r.json()["detail"]["inspection"]["persistence_status"]=="failed"
+
+
+def test_missing_reference_and_empty_registry():
+    image=np.full((256,256,3),95,np.uint8)
+    result=rule_engine.evaluate_image(image,config={"golden_image":"absent.png","checkpoints":[]})
+    assert result.verdict=="HOLD"
+    assert any(r.rule_id=="ERR-msil_tolerances" for r in result.rule_results)
+    assert next(r.status for r in result.rule_results if r.rule_id=="GATE-ALIGNMENT")=="REVIEW"

@@ -16,3 +16,4 @@ Pillow>=10.4,<13.0
 rapidocr-onnxruntime>=1.4.0
 zxing-cpp>=3.0.0
 reportlab>=5.0.0
+PyYAML>=6,<7

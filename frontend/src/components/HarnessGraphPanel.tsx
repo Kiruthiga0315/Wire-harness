@@ -282,7 +282,7 @@ export function HarnessGraphPanel() {
                           </td>
                           <td>
                             <strong style={{ color: '#0369a1' }}>
-                              {formatDistance(item.expected_distance_cm, item.expected_distance_cm * pixelsPerCm, displayUnit)}
+                              {formatDistance(item.expected_distance_cm, item.expected_distance_cm == null ? undefined : item.expected_distance_cm * pixelsPerCm, displayUnit)}
                             </strong>
                           </td>
                           <td>
@@ -292,12 +292,12 @@ export function HarnessGraphPanel() {
                           </td>
                           <td>
                             {item.deviation_cm !== null && item.deviation_cm !== undefined ? (
-                              <span style={{ color: Math.abs(item.deviation_cm) <= item.tolerance_cm ? '#16a34a' : '#dc2626', fontWeight: 600 }}>
+                              <span style={{ color: item.status === 'PASS' ? '#16a34a' : '#dc2626', fontWeight: 600 }}>
                                 {item.deviation_cm >= 0 ? `+${item.deviation_cm.toFixed(1)}` : item.deviation_cm.toFixed(1)} cm
                               </span>
                             ) : '—'}
                           </td>
-                          <td>± {item.tolerance_cm.toFixed(1)} cm</td>
+                          <td>{item.tolerance_cm == null ? '—' : '± ' + item.tolerance_cm.toFixed(1) + ' cm'}</td>
                           <td>
                             <StatusPill tone={tone}>{item.status}</StatusPill>
                           </td>

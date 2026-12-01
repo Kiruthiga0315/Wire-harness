@@ -56,10 +56,10 @@ export interface PhysicalVerificationItem {
   source: string
   target: string
   type: string
-  expected_distance_cm: number
+  expected_distance_cm: number | null
   detected_distance_cm: number | null
   deviation_cm: number | null
-  tolerance_cm: number
+  tolerance_cm: number | null
   status: 'PASS' | 'FAIL' | 'REVIEW'
   confidence: number
   message: string

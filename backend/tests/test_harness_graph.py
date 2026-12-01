@@ -87,8 +87,8 @@ def test_graph_api_returns_candidate_coordinates_and_images() -> None:
     )
     assert pv_cpt01["checkpoint_id"].startswith("CP-T")
     assert pv_cpt01["expected_distance_cm"] > 0
-    assert pv_cpt01["detected_distance_cm"] is not None
-    assert pv_cpt01["status"] in ("PASS", "REVIEW", "FAIL")
+    assert pv_cpt01["detected_distance_cm"] is None
+    assert pv_cpt01["status"] == "REVIEW"
 
     assert payload["verification_summary"] is not None
     assert payload["verification_summary"]["total_checkpoints"] == len(payload["physical_verifications"])

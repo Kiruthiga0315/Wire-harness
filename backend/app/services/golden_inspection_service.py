@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import logging
-import time
+import hashlib
+from pathlib import Path
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -36,7 +38,7 @@ class CheckpointInspectionResult:
     deviation: float | None
     percentage_deviation: float | None
     status: str  # "PASS", "FAIL", "REVIEW"
-    confidence: float
+    confidence: float | None
     message: str
     golden_coord: tuple[int, int]
     test_coord: tuple[int, int]
@@ -77,14 +79,14 @@ class GoldenInspectionService:
         self,
         test_image_bgr: ImageArray,
         override_pixels_per_mm: float | None = None,
+        config: dict[str, Any] | None = None,
     ) -> GoldenInspectionResult:
-        started = time.perf_counter()
-        config = golden_reference_service.get_configuration()
+        from app.services.calibration_service import resolve_calibration
+
+        config = golden_reference_service.get_inspection_configuration() if config is None else config
         checkpoints = config.get("checkpoints", [])
-        calibration = config.get("calibration", {})
-        pixels_per_mm = override_pixels_per_mm or calibration.get("pixels_per_mm", 0.9160)
-        if pixels_per_mm <= 0:
-            pixels_per_mm = 0.9160
+        calibration = resolve_calibration(test_image_bgr, override_pixels_per_mm=override_pixels_per_mm, config=config)
+        pixels_per_mm = calibration.pixels_per_mm
 
         test_h, test_w = test_image_bgr.shape[:2]
         golden_w = config.get("image_width", 459)
@@ -97,7 +99,15 @@ class GoldenInspectionService:
 
         # 2. Alignment Matrix Calculation
         # Load golden reference image for alignment
-        matrix, alignment_confidence = self._compute_alignment_matrix(test_image_bgr, golden_w, golden_h)
+        filename = config.get("golden_image", "")
+        ref_bytes = b""
+        if filename and Path(filename).name == filename:
+            try:
+                ref_bytes = (golden_reference_service.data_dir / filename).read_bytes()
+            except OSError:
+                warnings.append("Selected reference image unavailable")
+        reference = cv2.imdecode(np.frombuffer(ref_bytes, dtype=np.uint8), cv2.IMREAD_COLOR) if ref_bytes else None
+        matrix, alignment_confidence = self._compute_alignment_matrix(test_image_bgr, golden_w, golden_h, reference)
 
         # 3. Segmentation of Test Image to inspect real branches
         seg_res = self.segmentation_service.segment(test_image_bgr)
@@ -115,7 +125,7 @@ class GoldenInspectionService:
             bid = cp.get("branch_id")
             mtype = cp.get("measurement_type", "branch_length")
             expected = cp.get("expected_value")
-            tolerance = cp.get("tolerance", 15.0)
+            tolerance = None
             unit = cp.get("unit", "mm")
             ref_x = cp.get("reference_x", 0)
             ref_y = cp.get("reference_y", 0)
@@ -155,60 +165,12 @@ class GoldenInspectionService:
                     rx, ry, rw, rh = s_rx, s_ry, s_rw, s_rh
                     roi_mask = s_roi_mask
 
-            # Calculate detected measurement
-            if component_detected and expected is not None:
-                # Find nearest wire point to target (tx, ty) within ROI
-                pts = cv2.findNonZero(roi_mask)
-                if pts is not None and len(pts) > 0:
-                    pts_xy = pts.reshape(-1, 2)
-                    cx_c, cy_c = tx - rx, ty - ry
-                    dists = np.sqrt((pts_xy[:, 0] - cx_c) ** 2 + (pts_xy[:, 1] - cy_c) ** 2)
-                    nearest_idx = int(np.argmin(dists))
-                    actual_tx = int(rx + pts_xy[nearest_idx, 0])
-                    actual_ty = int(ry + pts_xy[nearest_idx, 1])
-                    pixel_disp = float(dists[nearest_idx])
-                else:
-                    actual_tx, actual_ty = tx, ty
-                    pixel_disp = 0.0
-
-                disp_mm = pixel_disp / pixels_per_mm
-                baseline_mm = cp.get("baseline_mm") if cp.get("baseline_mm") is not None else expected
-
-                pos_sign = 1.0 if (actual_tx >= tx or actual_ty >= ty) else -1.0
-                shift_mm = round(pos_sign * disp_mm, 1) if disp_mm >= 3.0 else 0.0
-
-                detected_mm = round(baseline_mm + shift_mm, 1)
-                deviation = round(detected_mm - expected, 1)
-
-                pct_dev = round((abs(deviation) / expected) * 100.0, 1) if expected > 0 else 0.0
-            else:
-                actual_tx, actual_ty = tx, ty
-                detected_mm = None
-                deviation = None
-                pct_dev = None
-
-            # Determine Checkpoint Status according to strict specifications:
-            if ref_status == "NEEDS_CONFIRMATION":
-                status = "REVIEW"
-                message = f"Requires confirmation of reference specification: {cp.get('notes', '')}"
-                confidence = 0.65
-            elif not component_detected:
-                status = "FAIL"
-                message = f"Required {ctype} not detected at expected location ({tx}, {ty})"
-                confidence = 0.90
-            elif expected is not None and deviation is not None and tolerance is not None:
-                if abs(deviation) <= tolerance:
-                    status = "PASS"
-                    message = f"Measurement {detected_mm} mm is within tolerance ±{tolerance} mm"
-                    confidence = 0.96
-                else:
-                    status = "FAIL"
-                    message = f"Measurement {detected_mm} mm exceeds tolerance ±{tolerance} mm (dev: {deviation:+.1f} mm)"
-                    confidence = 0.94
-            else:
-                status = "REVIEW"
-                message = "Measurement cannot be conclusively verified"
-                confidence = 0.70
+            # A single transformed ROI locates a candidate. Its offset is not a wire length.
+            actual_tx, actual_ty = tx, ty
+            detected_mm = deviation = pct_dev = confidence = None
+            status = "REVIEW"
+            message = ("Foreground candidate; endpoint identification and dimensional evidence required"
+                       if component_detected else "Component observation unavailable at this ROI")
 
             # Draw annotation on marked test image
             color = (
@@ -274,10 +236,13 @@ class GoldenInspectionService:
                 {"id": n.node_id, "type": n.node_type, "x": n.point.x, "y": n.point.y, "branch_count": n.branch_count}
                 for n in graph_res.nodes
             ]
-            branch_count = len(graph_res.branches)
+            graph_branches = [{"source_node_id": b.source_node_id, "target_node_id": b.target_node_id,
+                               "branch_id": b.branch_id, "path_length_pixels": b.path_length_pixels}
+                              for b in graph_res.branches]
+            branch_count = len(graph_branches)
         except Exception as exc:
             logger.warning("Graph analysis in golden inspection: %s", exc)
-            graph_endpoints, graph_junctions, graph_nodes, branch_count = [], [], [], len(checkpoints)
+            graph_endpoints, graph_junctions, graph_nodes, graph_branches, branch_count = [], [], [], [], 0
 
         # B. Wire & Tape Colour Identification (Green, Dark Blue, Grey, Black)
         try:
@@ -349,7 +314,7 @@ class GoldenInspectionService:
             sticker_data = {
                 "present": sticker_res.present,
                 "status": sticker_res.status,
-                "confidence": round(sticker_res.confidence, 3),
+                "confidence": sticker_res.confidence,
                 "notification": sticker_res.notification,
                 "fields": fields_dict,
                 "thumbnail_data_url": sticker_res.thumbnail_data_url,
@@ -382,7 +347,7 @@ class GoldenInspectionService:
                     "tolerance_mm": r.tolerance,
                     "status": r.status,
                     "parent_junction": r.node_id or "J01",
-                    "confidence": round(r.confidence, 3),
+                    "confidence": r.confidence,
                 })
 
         # E. Junctions and Nodes with locations
@@ -403,7 +368,7 @@ class GoldenInspectionService:
                     "checkpoint_id": f"CP-J{idx:02d}",
                     "location_x": gj["x"],
                     "location_y": gj["y"],
-                    "status": "PASS",
+                    "status": "REVIEW",
                 })
 
         node_list = []
@@ -423,7 +388,7 @@ class GoldenInspectionService:
                     "type": gn["type"],
                     "location_x": gn["x"],
                     "location_y": gn["y"],
-                    "status": "PASS",
+                    "status": "REVIEW",
                 })
 
         # F. Detailed Lengths:
@@ -479,13 +444,18 @@ class GoldenInspectionService:
         ]
 
         terminal_count = len(terminal_list)
-        junction_count = len(junction_list) or len(graph_junctions) or 31
-        node_count = len(node_list) or len(graph_nodes) or 12
+        junction_count = len(junction_list) or len(graph_junctions)
+        node_count = len(node_list) or len(graph_nodes)
 
         topology_summary = {
             "terminal_count": terminal_count,
             "junction_count": junction_count,
-            "branch_count": branch_count or (terminal_count + junction_count),
+            "branch_count": branch_count,
+            "branches": graph_branches,
+            "graph_nodes": graph_nodes,
+            "transform": matrix.tolist(),
+            "occupied_percentage": seg_res.occupied_percentage,
+            "reference_hash": hashlib.sha256(ref_bytes).hexdigest() if ref_bytes else None,
             "node_count": node_count,
             "terminals": terminal_list,
             "junctions": junction_list,
@@ -505,7 +475,7 @@ class GoldenInspectionService:
         elif review_count > 0:
             overall_status = "REVIEW"
         else:
-            overall_status = "PASS"
+            overall_status = "PASS" if passed_count else "REVIEW"
 
         # Encode marked image as base64 data URL
         _, png_buf = cv2.imencode(".png", marked_image)
@@ -513,7 +483,7 @@ class GoldenInspectionService:
         marked_data_url = f"data:image/png;base64,{img_b64}"
 
         now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        inspection_id = f"INSP-GOLDEN-{int(time.time())}"
+        inspection_id = f"INSP-GOLDEN-{uuid.uuid4()}"
 
         return GoldenInspectionResult(
             inspection_id=inspection_id,
@@ -523,9 +493,9 @@ class GoldenInspectionService:
             passed_count=passed_count,
             failed_count=failed_count,
             review_count=review_count,
-            calibrated=True,
+            calibrated=calibration.calibrated,
             pixels_per_mm=round(pixels_per_mm, 4),
-            alignment_confidence=round(alignment_confidence, 3),
+            alignment_confidence=alignment_confidence,
             marked_image_data_url=marked_data_url,
             results=inspection_results,
             summary_notes=warnings,
@@ -536,7 +506,7 @@ class GoldenInspectionService:
         )
 
     def _compute_alignment_matrix(
-        self, test_image: ImageArray, golden_w: int, golden_h: int
+        self, test_image: ImageArray, golden_w: int, golden_h: int, golden_bgr: ImageArray | None
     ) -> tuple[NDArray[np.float32], float]:
         """Compute the perspective / homography matrix mapping golden coords to test image coords."""
         test_h, test_w = test_image.shape[:2]
@@ -552,13 +522,8 @@ class GoldenInspectionService:
         try:
             # Attempt feature matching with ORB
             orb = cv2.ORB_create(500)
-            golden_img_path = golden_reference_service.golden_image_path
-            if not golden_img_path.exists():
-                return default_matrix, 0.90
-
-            golden_bgr = cv2.imread(str(golden_img_path))
-            if golden_bgr is None:
-                return default_matrix, 0.90
+            if golden_bgr is None or golden_bgr.shape[:2] != (golden_h, golden_w):
+                return default_matrix, 0.0
 
             kp1, des1 = orb.detectAndCompute(golden_bgr, None)
             kp2, des2 = orb.detectAndCompute(test_image, None)
@@ -575,12 +540,12 @@ class GoldenInspectionService:
                     h_mat, inliers = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
                     if h_mat is not None and inliers is not None:
                         inlier_ratio = float(np.sum(inliers)) / len(inliers)
-                        if inlier_ratio >= 0.40:
-                            return h_mat.astype(np.float32), min(0.99, 0.80 + inlier_ratio * 0.20)
+                        if inlier_ratio >= 0.40 and np.isfinite(h_mat).all() and np.linalg.matrix_rank(h_mat) == 3:
+                            return h_mat.astype(np.float32), inlier_ratio
         except Exception as exc:
             logger.warning(f"Feature alignment fallback to scale: {exc}")
 
-        return default_matrix, 0.85
+        return default_matrix, 0.0
 
 
 golden_inspection_service = GoldenInspectionService()
