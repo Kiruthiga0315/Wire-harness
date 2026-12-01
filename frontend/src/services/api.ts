@@ -3,7 +3,7 @@ import type { HarnessGraphResponse, SegmentationResponse } from '../types/engine
 import type { CheckpointPayload, EngineeringCheckpoint } from '../types/checkpoint'
 import type { MockInspectionResponse } from '../types/inspection'
 import type { ColorInspectionResponse } from '../types/colorInspection'
-import type { InspectionReportResponse, StickerInspectionReport } from '../types/report'
+import type { InspectionReportResponse } from '../types/report'
 import type { WireColorIdentificationResponse } from '../types/wireColor'
 import type { FeatureExtractionResponse } from '../types/featureExtraction'
 import type { HarnessVerdict, RuleEvaluationRequest } from '../types/rules' 
@@ -183,21 +183,6 @@ async function checkpointRequest<T>(url: string, init?: RequestInit): Promise<T>
   } catch (error) {
     if (error instanceof ApiError) throw error
     throw new ApiError('Checkpoint database unavailable. Check that the backend is running.')
-  }
-}
-
-export async function runStickerInspection(): Promise<StickerInspectionReport> {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/inspections/sticker`, {
-      method: 'POST',
-    })
-    if (!response.ok) {
-      throw new ApiError('Specification sticker inspection failed.', response.status)
-    }
-    return await response.json() as StickerInspectionReport
-  } catch (error) {
-    if (error instanceof ApiError) throw error
-    throw new ApiError('Sticker inspection service unavailable. Check that the backend is running.')
   }
 }
 

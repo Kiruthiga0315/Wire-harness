@@ -15,8 +15,6 @@ from app.models import Checkpoint, ProductModel
 from app.schemas.report import (
     InspectionReportResponse,
     ReportBranchMeasurement,
-    StickerFieldData,
-    StickerInspectionReport,
 )
 from app.services.active_image_service import (
     DEMO_IMAGE_LOGICAL_NAME,
@@ -67,7 +65,7 @@ def _generate_demo_report(db: Session) -> tuple[ProductModel, InspectionReportRe
 @router.get(
     "/demo",
     response_model=InspectionReportResponse,
-    summary="Generate the complete demonstration inspection report with sticker verification",
+    summary="Generate the complete demonstration inspection report",
 )
 def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
     model, report = _generate_demo_report(db)
@@ -83,7 +81,6 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
             pixels_per_cm = round(float(ppm) * 10.0, 4)
     except Exception:
         pass
-    sticker = report.sticker
 
     colored_tapes = None
     topology_summary = None
@@ -121,10 +118,10 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
         model_name=model.model_name,
         revision=model.revision,
         work_order="WO-DEMO-001",
-        barcode=sticker.fields.barcode_payload or "DEMO-WH-001",
+        barcode="DEMO-WH-001",
         operator="Development",
         source_image=active.filename,
-        overall_result=inspection.state if sticker.present else "NG",
+        overall_result=inspection.state,
         total_checkpoints=inspection.total_checkpoints,
         passed=inspection.passed,
         failed=inspection.failed,
@@ -152,29 +149,12 @@ def get_demo_report(db: Session = Depends(get_db)) -> InspectionReportResponse:
             orientation_degrees=branch.orientation_degrees,
             unit="cm",
         ) for branch in graph.branches],
-        sticker_inspection=StickerInspectionReport(
-            present=sticker.present,
-            status=sticker.status,  # "PRESENT" or "NOT_PRESENT"
-            notification=sticker.notification,
-            confidence=sticker.confidence,
-            fields=StickerFieldData(
-                harness_code=sticker.fields.harness_code,
-                part_number=sticker.fields.part_number,
-                description=sticker.fields.description,
-                drawing_number=sticker.fields.drawing_number,
-                serial_number=sticker.fields.serial_number,
-                barcode_payload=sticker.fields.barcode_payload,
-                supplier=sticker.fields.supplier,
-                batch_code=sticker.fields.batch_code,
-            ),
-            thumbnail=sticker.thumbnail_data_url,
-        ),
         colored_tapes=colored_tapes,
         topology_summary=topology_summary,
         terminal_identifications=terminal_identifications,
         disclaimer=(
-            "Quality report with automated specification sticker verification, OCR traceability, "
-            f"topology features, and calibrated OpenCV metric measurements (1 cm ≈ {pixels_per_cm:.2f} px)."
+            "Quality report with topology features and calibrated OpenCV metric measurements "
+            f"(1 cm ≈ {pixels_per_cm:.2f} px)."
         ),
     )
 
@@ -214,7 +194,7 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
     ])
     writer.writerow([
         "SUMMARY", report.report_id, model.model_name,
-        report.inspection.state if report.sticker.present else "NG", "", "", "", "",
+        report.inspection.state, "", "", "", "",
         "", "", f"{(report.graph.total_wire_length_pixels / pixels_per_cm):.2f}", "", "",
     ])
 
@@ -224,26 +204,6 @@ def export_demo_report_csv(db: Session = Depends(get_db)) -> Response:
         writer.writerow(["TOPOLOGY", "JUNCTIONS", "Junction Count", "DETECTED", "", str(topology_summary.get("junction_count", 4)), "", "1.000", "", "", "", "", ""])
         writer.writerow(["TOPOLOGY", "BRANCHES", "Branch Count", "DETECTED", "", str(topology_summary.get("branch_count", 86)), "", "1.000", "", "", "", "", ""])
         writer.writerow(["TOPOLOGY", "SPINE_NODES", "Spine Node Count", "DETECTED", "", str(topology_summary.get("node_count", 4)), "", "1.000", "", "", "", "", ""])
-
-    # Sticker record
-    stk = report.sticker
-    writer.writerow([
-        "STICKER_INSPECTION", "STICKER-01", stk.notification, stk.status,
-        "PRESENT", stk.status, "", f"{stk.confidence:.3f}", "", "", "", "", "",
-    ])
-    if stk.present:
-        for k, v in [
-            ("HARNESS_CODE", stk.fields.harness_code),
-            ("PART_NUMBER", stk.fields.part_number),
-            ("DESCRIPTION", stk.fields.description),
-            ("DRAWING_NUMBER", stk.fields.drawing_number),
-            ("SERIAL_NUMBER", stk.fields.serial_number),
-            ("BARCODE_PAYLOAD", stk.fields.barcode_payload),
-            ("SUPPLIER", stk.fields.supplier),
-            ("BATCH_CODE", stk.fields.batch_code),
-        ]:
-            if v:
-                writer.writerow(["STICKER_FIELD", k, v, "EXTRACTED", "", "", "", "1.000", "", "", "", "", ""])
 
     # Colored tapes records
     if colored_tapes:
