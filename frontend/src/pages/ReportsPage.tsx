@@ -1,7 +1,5 @@
 import {
-  CheckCircle2,
   CircleDot,
-  CircleX,
   Download,
   FileText,
   GitBranch,
@@ -10,7 +8,6 @@ import {
   RefreshCw,
   Ruler,
   Scan,
-  ScanBarcode,
   Search,
   TriangleAlert,
 } from 'lucide-react'
@@ -114,7 +111,6 @@ export function ReportsPage() {
     }
   }
 
-  const sticker = report?.sticker_inspection
   const tapes = report?.colored_tapes
   const top = report?.topology_summary
 
@@ -123,7 +119,7 @@ export function ReportsPage() {
       <PageHeader
         eyebrow="QUALITY RECORDS & TRACEABILITY"
         title="Inspection Report & Certificate"
-        description="Official wire harness compliance certificate with specification sticker verification, complete topology (terminals, junctions, nodes), colored tapes, and calibrated metric dimensions."
+        description="Official wire harness compliance certificate with complete topology (terminals, junctions, nodes), colored tapes, and calibrated metric dimensions."
         actions={
           <div style={{ display: 'flex', gap: '0.6rem' }}>
             <button className="button button--primary" onClick={() => void exportPdf()} disabled={exportingPdf}>
@@ -278,98 +274,6 @@ export function ReportsPage() {
               </div>
               <small style={{ marginTop: 4 }}>Green / Blue / Gray tapes</small>
             </article>
-
-            <article style={{ borderLeft: '3px solid #2563eb' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#2563eb', marginBottom: 4 }}>
-                <span style={{ fontSize: 13 }}>🏷️</span>
-                <span style={{ margin: 0, fontWeight: 700 }}>8. Spec Sticker</span>
-              </div>
-              <strong style={{ fontSize: 14, color: sticker?.present ? 'var(--green-600)' : 'var(--navy-900)' }}>
-                {sticker?.status || 'PRESENT'}
-              </strong>
-              <small style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 140 }}>
-                {sticker?.fields?.part_number ? `Part: ${sticker.fields.part_number}` : 'OCR verified'}
-              </small>
-            </article>
-          </section>
-
-          {/* Specification Sticker Presence & Extraction Banner */}
-          <section className="panel sticker-report-panel">
-            <div className="panel-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
-                <ScanBarcode size={20} />
-                <div>
-                  <p className="eyebrow">TRACEABILITY & LABELLING</p>
-                  <h2>8. Specification Sticker & Optical Barcode Traceability</h2>
-                </div>
-              </div>
-              <StatusPill tone={sticker?.present ? 'pass' : 'ng'}>
-                {sticker?.present ? 'STICKER PRESENT' : 'NO STICKER PRESENT'}
-              </StatusPill>
-            </div>
-
-            {sticker?.present ? (
-              <div className="sticker-content-grid" style={{ display: 'grid', gridTemplateColumns: sticker.thumbnail ? '1fr 220px' : '1fr', gap: '1.5rem', padding: '1rem 0 0.5rem' }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '1rem', color: '#10b981' }}>
-                    <CheckCircle2 size={18} />
-                    <strong style={{ fontSize: '0.95rem' }}>{sticker.notification}</strong>
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.8rem' }}>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Harness Code</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '1.25rem', fontWeight: 800, color: '#0284c7' }}>{sticker.fields.harness_code || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Part Number</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '1.1rem', fontWeight: 700, color: '#0f172a' }}>{sticker.fields.part_number || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Description</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '0.95rem', fontWeight: 600, color: '#1e293b' }}>{sticker.fields.description || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Drawing Number</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '0.95rem', fontWeight: 600, color: '#1e293b' }}>{sticker.fields.drawing_number || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>2D Barcode (Data Matrix)</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '0.85rem', fontWeight: 700, color: '#0369a1', wordBreak: 'break-all' }}>{sticker.fields.barcode_payload || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Serial / Lot No</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '0.85rem', fontWeight: 600, color: '#1e293b', wordBreak: 'break-all' }}>{sticker.fields.serial_number || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Supplier / Vendor</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '1.05rem', fontWeight: 700, color: '#0f172a' }}>{sticker.fields.supplier || '—'}</p>
-                    </div>
-                    <div className="sticker-field-box" style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
-                      <span style={{ fontSize: '0.72rem', color: '#475569', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Batch Code</span>
-                      <p style={{ margin: '0.2rem 0 0', fontSize: '1.05rem', fontWeight: 700, color: '#0f172a' }}>{sticker.fields.batch_code || '—'}</p>
-                    </div>
-                  </div>
-                </div>
-
-                {sticker.thumbnail && (
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: '#f8fafc', padding: '0.75rem', borderRadius: '8px', border: '1px solid #cbd5e1', boxShadow: '0 2px 8px rgba(0,0,0,0.05)' }}>
-                    <img src={sticker.thumbnail} alt="Detected sticker crop" style={{ maxWidth: '100%', maxHeight: '180px', borderRadius: '4px', objectFit: 'contain' }} />
-                    <span style={{ marginTop: '0.5rem', fontSize: '0.72rem', fontWeight: 600, color: '#475569' }}>Sticker Crop ({(sticker.confidence * 100).toFixed(0)}% conf)</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', padding: '1.25rem', background: 'rgba(239, 68, 68, 0.1)', border: '1px solid rgba(239, 68, 68, 0.3)', borderRadius: '8px', marginTop: '1rem', color: '#f87171' }}>
-                <CircleX size={24} />
-                <div>
-                  <strong style={{ fontSize: '1rem' }}>NO STICKER IS PRESENT ON THIS WIRE HARNESS</strong>
-                  <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: '#fca5a5' }}>
-                    Inspection notification: The automated visual inspection did not detect a specification label or 2D Data Matrix barcode on the workpiece. Verify label placement on the assembly line.
-                  </p>
-                </div>
-              </div>
-            )}
           </section>
 
           {/* Section 6: Inter-Component Lengths in Report */}
@@ -485,7 +389,7 @@ export function ReportsPage() {
               <span>OVERALL RESULT</span>
               <strong>{report.overall_result}</strong>
               <small>
-                {report.passed} PASS · {report.failed} NG · {sticker?.present ? 'Sticker OK' : 'Missing Sticker'}
+                {report.passed} PASS · {report.failed} NG
               </small>
             </article>
             <article>

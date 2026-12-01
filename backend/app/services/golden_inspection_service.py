@@ -16,7 +16,6 @@ from numpy.typing import NDArray
 from app.services.golden_reference_service import golden_reference_service
 from app.services.harness_graph_service import HarnessGraphService
 from app.services.harness_segmentation_service import HarnessSegmentationService
-from app.services.sticker_inspection_service import StickerInspectionService
 from app.services.wire_color_service import WireColorIdentificationService
 
 logger = logging.getLogger(__name__)
@@ -73,7 +72,6 @@ class GoldenInspectionService:
         self.segmentation_service = HarnessSegmentationService()
         self.graph_service = HarnessGraphService()
         self.color_service = WireColorIdentificationService()
-        self.sticker_service = StickerInspectionService()
 
     def inspect_image(
         self,
@@ -307,28 +305,7 @@ class GoldenInspectionService:
             logger.warning("Color identification in golden inspection: %s", exc)
             colored_tapes = {}
 
-        # C. Specification Sticker Inspection
-        try:
-            sticker_res = self.sticker_service.inspect(test_image_bgr)
-            fields_dict = asdict(sticker_res.fields) if sticker_res.fields else {}
-            sticker_data = {
-                "present": sticker_res.present,
-                "status": sticker_res.status,
-                "confidence": sticker_res.confidence,
-                "notification": sticker_res.notification,
-                "fields": fields_dict,
-                "thumbnail_data_url": sticker_res.thumbnail_data_url,
-            }
-        except Exception as exc:
-            logger.warning("Sticker inspection in golden inspection: %s", exc)
-            sticker_data = {
-                "present": False,
-                "status": "NOT_PRESENT",
-                "confidence": 0.0,
-                "notification": str(exc),
-                "fields": {},
-                "thumbnail_data_url": None,
-            }
+        sticker_data: dict[str, Any] = {}
 
         # D. Terminal Identifications and Locations
         terminal_list = []

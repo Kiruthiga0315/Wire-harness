@@ -15,10 +15,6 @@ from app.services.harness_graph_service import (
 )
 from app.services.harness_segmentation_service import HarnessSegmentationService, ImageArray
 from app.services.mock_inspection_service import MockInspectionService
-from app.services.sticker_inspection_service import (
-    StickerInspectionOutcome,
-    StickerInspectionService,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,17 +24,15 @@ class InspectionReportResult:
     inspection: MockInspectionResponse
     graph: HarnessGraphResult
     annotated_image: ImageArray
-    sticker: StickerInspectionOutcome
 
 
 class ReportingService:
-    """Builds an in-memory development report with graph topology and sticker OCR verification."""
+    """Builds an in-memory development report without altering its source image."""
 
     def __init__(self) -> None:
         self.segmentation_service = HarnessSegmentationService()
         self.graph_service = HarnessGraphService()
         self.inspection_service = MockInspectionService()
-        self.sticker_service = StickerInspectionService()
 
     def generate(
         self,
@@ -49,7 +43,6 @@ class ReportingService:
         inspection = self.inspection_service.evaluate(model, checkpoints)
         segmentation = self.segmentation_service.segment(image)
         graph = self.graph_service.analyse(segmentation.binary_mask, base_image=image)
-        sticker = self.sticker_service.inspect(image)
         generated_at = datetime.now(UTC)
 
         return InspectionReportResult(
@@ -58,7 +51,6 @@ class ReportingService:
             inspection=inspection,
             graph=graph,
             annotated_image=self._annotate_measurements(graph),
-            sticker=sticker,
         )
 
     @staticmethod
