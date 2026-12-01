@@ -70,9 +70,9 @@ def clear_feature_cache() -> None:
     _feature_cache.clear()
 
 
-def _get_feature_cache_key(image: ImageArray, req: FeatureExtractionRequest) -> str:
-    h = hashlib.sha256(image.tobytes()[:16384]).hexdigest()
-    return f"{image.shape}_{h}_{req.canny_low_threshold}_{req.canny_high_threshold}_{req.min_contour_area}"
+def _get_feature_cache_key(image: ImageArray, req: FeatureExtractionRequest, filename: str = "") -> str:
+    h = hashlib.sha256(image.tobytes()).hexdigest()
+    return f"{filename}_{image.shape}_{h}_{req.canny_low_threshold}_{req.canny_high_threshold}_{req.min_contour_area}"
 
 
 
@@ -528,13 +528,15 @@ def extract_active_image_features(
 ) -> FeatureExtractionResponse:
     active = active_image_service.get_active_image()
     cfg = payload or FeatureExtractionRequest()
-    cache_key = _get_feature_cache_key(active.bgr_image, cfg)
+    cache_key = _get_feature_cache_key(active.bgr_image, cfg, active.filename)
     if cache_key in _feature_cache:
         return _feature_cache[cache_key]
 
     try:
+        seg_result = segmentation_service.segment(active.bgr_image, filename=active.filename)
         res = feature_extraction_service.extract_features(
             active.bgr_image,
+            seg_result=seg_result,
             config=cfg,
         )
         _feature_cache[cache_key] = res
@@ -562,13 +564,15 @@ def extract_demo_image_features(
         image = active.bgr_image
 
     cfg = payload or FeatureExtractionRequest()
-    cache_key = _get_feature_cache_key(image, cfg)
+    cache_key = _get_feature_cache_key(image, cfg, "demo")
     if cache_key in _feature_cache:
         return _feature_cache[cache_key]
 
     try:
+        seg_result = segmentation_service.segment(image, filename="demo")
         res = feature_extraction_service.extract_features(
             image,
+            seg_result=seg_result,
             config=cfg,
         )
         _feature_cache[cache_key] = res

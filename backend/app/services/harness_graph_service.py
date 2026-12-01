@@ -43,6 +43,7 @@ class GraphBranch:
     orientation_degrees: float
     path_length_cm: float = 0.0
     straight_distance_cm: float = 0.0
+    points: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +107,7 @@ class HarnessGraphService:
         *,
         base_image: ImageArray | None = None,
         pixels_per_cm: float | None = None,
+        skeleton_mask: ImageArray | None = None,
     ) -> HarnessGraphResult:
         if binary_mask.ndim != 2:
             raise ValueError("Expected a single-channel binary mask")
@@ -123,7 +125,10 @@ class HarnessGraphService:
                 w = int(binary_mask.shape[1])
                 pixels_per_cm = round(47.70 * (w / 459), 4)
 
-        skeleton_bool = skeletonize(binary_mask > 0)
+        if skeleton_mask is not None and skeleton_mask.shape[:2] == binary_mask.shape[:2]:
+            skeleton_bool = skeleton_mask > 0
+        else:
+            skeleton_bool = skeletonize(binary_mask > 0)
         skeleton = skeleton_bool.astype(np.uint8)
         neighbour_kernel = np.ones((3, 3), dtype=np.uint8)
         neighbour_kernel[1, 1] = 0
@@ -280,6 +285,7 @@ class HarnessGraphService:
                 orientation_degrees=self._orientation(source_point, target_point),
                 path_length_cm=round(path_length / pixels_per_cm, 2),
                 straight_distance_cm=round(straight_dist / pixels_per_cm, 2),
+                points=tuple((int(px), int(py)) for py, px in zip(component_y, component_x)),
             ))
 
         incident: dict[str, list[GraphBranch]] = {node_id: [] for node_id in node_ids}

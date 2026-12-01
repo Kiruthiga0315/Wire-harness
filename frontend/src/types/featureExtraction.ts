@@ -114,16 +114,54 @@ export interface GeometricFeatures {
   pairwise_feature_distances: PairwiseDistance[]
 }
 
+export interface TerminalFeature {
+  id: string
+  label: string
+  bounding_box: BoundingBox
+  center_x: number
+  center_y: number
+  is_individual_pin: boolean
+  parent_connector_id?: string | null
+  associated_endpoint_id?: string | null
+  associated_branch_id?: string | null
+  is_uncertain: boolean
+  source: 'OPENCV' | 'YOLO'
+  confidence: number
+}
+
+export interface ConnectorFeature {
+  id: string
+  label: string
+  bounding_box: BoundingBox
+  center_x: number
+  center_y: number
+  pin_ids: string[]
+  is_uncertain: boolean
+  source: 'OPENCV' | 'YOLO'
+  confidence: number
+}
+
+export interface NoiseCleaningSummary {
+  removed_noise_blobs: number
+  removed_skeleton_spurs: number
+  preserved_uncertain_components: number
+}
+
 export interface FeatureVisualizations {
-  // 10 Diagnostic Engineering Views
+  // Dedicated Feature Extraction Engineering Views
   original_image?: string | null
   preprocessed_image?: string | null
   segmentation_overlay?: string | null
   binary_mask?: string | null
   isolated_harness?: string | null
+  cleaned_input_visualization?: string | null
   contour_visualization?: string | null
   skeleton_visualization?: string | null
+  terminal_detection_visualization?: string | null
+  connector_detection_visualization?: string | null
   endpoints_junctions_visualization?: string | null
+  endpoint_detection_visualization?: string | null
+  junction_detection_visualization?: string | null
   branch_paths_visualization?: string | null
   feature_extraction_results?: string | null
 
@@ -152,11 +190,19 @@ export interface FeatureExtractionResponse {
   edge_statistics: EdgeStatistics
   contour_information: ContourInformation
   skeleton_features: SkeletonFeatures
+  terminals?: TerminalFeature[]
+  connectors?: ConnectorFeature[]
+  trunk_branch_ids?: string[]
+  noise_cleaning?: NoiseCleaningSummary | null
   candidate_regions_for_part_id: CandidateRegionForPartId[]
   geometric_features: GeometricFeatures
   visualizations?: FeatureVisualizations | null
   quality_control?: QualityControlSummary | null
   model_status?: string
+  yolo_available?: boolean
+  yolo_status?: string
+  yolo_classes?: string[]
+  image_suitability_warning?: string | null
   processing_time_ms: number
   warnings: string[]
   errors: string[]

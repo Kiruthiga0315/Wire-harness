@@ -567,18 +567,23 @@ export async function downloadGoldenReportPdf(): Promise<void> {
   }
 }
 
-export async function runFeatureExtraction(config?: Record<string, unknown>): Promise<FeatureExtractionResponse> {
+export async function runFeatureExtraction(
+  config?: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<FeatureExtractionResponse> {
   try {
     const response = await fetch(`${API_BASE_URL}/api/engineering/feature-extraction`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config ?? {}),
+      signal,
     })
     if (!response.ok) {
       throw new ApiError('Feature extraction failed.', response.status)
     }
     return (await response.json()) as FeatureExtractionResponse
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
     if (error instanceof ApiError) throw error
     throw new ApiError('Failed to execute feature extraction pipeline.')
   }

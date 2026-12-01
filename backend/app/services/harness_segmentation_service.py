@@ -175,32 +175,44 @@ class HarnessSegmentationService:
         border_median_gray = self._estimate_border_median(gray)
         bg_is_light = border_median_gray > 127.0
 
-        raw_mask, otsu_val = self._build_raw_foreground_mask(
-            gray_blur=gray_blur,
-            hsv=hsv,
-            lab=lab,
-            bg_is_light=bg_is_light,
-            border_median_gray=border_median_gray,
-        )
+        green_overlay_mask = self._extract_green_overlay_mask(image, hsv)
+        if green_overlay_mask is not None:
+            raw_mask = green_overlay_mask
+            otsu_val = 0.0
+            cleaned_mask, removed_text_count, excluded_border_count = self._clean_green_overlay_mask(
+                raw_mask,
+                self.minimum_component_area_ratio,
+            )
+        else:
+            raw_mask, otsu_val = self._build_raw_foreground_mask(
+                gray_blur=gray_blur,
+                hsv=hsv,
+                lab=lab,
+                bg_is_light=bg_is_light,
+                border_median_gray=border_median_gray,
+            )
 
-        # Keep pre-filter morphological close tight (<= 3 px) so board stickers
-        # near wires do not bridge onto the harness trunk.
-        bridge_size = max(3, min(3, self.closing_kernel_size) | 1)
-        closing_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_size, bridge_size))
-        closed_mask = cv2.morphologyEx(
-            raw_mask, cv2.MORPH_CLOSE, closing_kernel, iterations=self.closing_iterations
-        )
+            # Keep pre-filter morphological close tight (<= 3 px) so board stickers
+            # near wires do not bridge onto the harness trunk.
+            bridge_size = max(3, min(3, self.closing_kernel_size) | 1)
+            closing_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_size, bridge_size))
+            closed_mask = cv2.morphologyEx(
+                raw_mask, cv2.MORPH_CLOSE, closing_kernel, iterations=self.closing_iterations
+            )
 
-        cleaned_mask, removed_text_count, excluded_border_count = self._suppress_text_and_board_clutter(
-            closed_mask,
-            gray_blur,
-            hsv,
-            self.minimum_component_area_ratio,
-            bg_is_light=bg_is_light,
-        )
+            cleaned_mask, removed_text_count, excluded_border_count = self._suppress_text_and_board_clutter(
+                closed_mask,
+                gray_blur,
+                hsv,
+                self.minimum_component_area_ratio,
+                bg_is_light=bg_is_light,
+            )
 
         # Fill tiny internal glare pinholes without flooding spaces between wires.
         cleaned_mask = self._fill_small_holes(cleaned_mask, max_hole_area=120)
+
+        # Bridge tape-wrap and grey-wire gaps so starting wires and terminals remain attached.
+        cleaned_mask = self._bridge_detached_terminals(cleaned_mask, gray_blur)
 
         # Zero outermost 2 px boundary to eliminate camera frame edge noise.
         cleaned_mask[0:2, :] = 0
@@ -247,6 +259,154 @@ class HarnessSegmentationService:
             model_status=model_status_msg,
             segmentation_confidence=confidence,
         )
+
+    @staticmethod
+    def _extract_green_overlay_mask(image: ImageArray, hsv: ImageArray) -> ImageArray | None:
+        """Extract only green harness pixels when input is a green-overlaid preprocessed image."""
+        b, g, r = cv2.split(image)
+        green_excess = g.astype(np.int16) - np.maximum(b, r).astype(np.int16)
+        strict_green = (
+            (hsv[:, :, 0] >= 35)
+            & (hsv[:, :, 0] <= 90)
+            & (hsv[:, :, 1] >= 65)
+            & (hsv[:, :, 2] >= 35)
+            & (green_excess >= 18)
+        )
+        if float(np.mean(strict_green)) < 0.015:
+            return None
+
+        soft_green = (
+            (hsv[:, :, 0] >= 32)
+            & (hsv[:, :, 0] <= 95)
+            & (hsv[:, :, 1] >= 45)
+            & (hsv[:, :, 2] >= 28)
+            & (green_excess >= 10)
+        )
+        dilated_strict = cv2.dilate(strict_green.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+        green_mask = ((strict_green | (soft_green & dilated_strict)).astype(np.uint8)) * 255
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        return cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, close_k, iterations=1)
+
+    @staticmethod
+    def _clean_green_overlay_mask(
+        mask: ImageArray,
+        min_area_ratio: float,
+    ) -> tuple[ImageArray, int, int]:
+        """Remove tiny stray green speckles and border artifacts while keeping green harness branches/connectors."""
+        comp_count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if comp_count <= 1:
+            return mask.copy(), 0, 0
+
+        h, w = mask.shape[:2]
+        total_pixels = float(h * w)
+        min_area = max(18, round(total_pixels * min_area_ratio))
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        max_lbl = int(np.argmax(areas)) + 1
+
+        cleaned = np.zeros_like(mask)
+        cleaned[labels == max_lbl] = 255
+        dist_to_main = cv2.distanceTransform(cv2.bitwise_not(cleaned), cv2.DIST_L2, 3)
+
+        removed = 0
+        excluded_border = 0
+        prox_thresh = max(72.0, 0.072 * float(max(h, w)))
+        min_keep_area = max(45, int(total_pixels * 0.00014))
+
+        for lbl in range(1, comp_count):
+            if lbl == max_lbl:
+                continue
+            area = int(stats[lbl, cv2.CC_STAT_AREA])
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            touches_border = bx <= 2 or by <= 2 or bx + bw >= w - 2 or by + bh >= h - 2
+            is_border_artifact = touches_border and area < max(300, int(total_pixels * 0.001))
+            if is_border_artifact:
+                excluded_border += 1
+                continue
+
+            comp_pixels = labels == lbl
+            min_dist = float(np.min(dist_to_main[comp_pixels]))
+            if area >= max(100, int(total_pixels * 0.0004)) or (area >= min_keep_area and min_dist <= prox_thresh):
+                cleaned[comp_pixels] = 255
+            else:
+                removed += 1
+
+        return cleaned, removed, excluded_border
+
+    @staticmethod
+    def _bridge_detached_terminals(mask: ImageArray, gray: ImageArray) -> ImageArray:
+        """Reconnect wire ends and terminals split by white tape wraps or faint grey wire necks."""
+        comp_count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if comp_count <= 2:
+            return mask
+
+        h, w = mask.shape[:2]
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        max_lbl = int(np.argmax(areas)) + 1
+        connected_mask = (labels == max_lbl).astype(np.uint8) * 255
+        bridged = mask.copy()
+        max_gap = min(75.0, max(36.0, 0.072 * float(max(h, w))))
+
+        dist_map = cv2.distanceTransform(cv2.bitwise_not(connected_mask), cv2.DIST_L2, 3)
+        pending: list[tuple[float, int]] = []
+        for lbl in range(1, comp_count):
+            if lbl == max_lbl:
+                continue
+            comp_px = labels == lbl
+            d_min = float(np.min(dist_map[comp_px]))
+            if d_min <= max_gap:
+                pending.append((d_min, lbl))
+        pending.sort(key=lambda item: item[0])
+
+        for _, lbl in pending:
+            comp_bin = (labels == lbl).astype(np.uint8) * 255
+            c_cnts, _ = cv2.findContours(comp_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            m_cnts, _ = cv2.findContours(connected_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if not c_cnts or not m_cnts:
+                continue
+
+            c_pts = np.vstack([c.reshape(-1, 2) for c in c_cnts])
+            m_pts = np.vstack([m.reshape(-1, 2) for m in m_cnts])
+            if len(c_pts) > 400:
+                c_pts = c_pts[:: max(1, len(c_pts) // 400)]
+            if len(m_pts) > 1500:
+                m_pts = m_pts[:: max(1, len(m_pts) // 1500)]
+
+            diff = c_pts[:, None, :].astype(np.float32) - m_pts[None, :, :].astype(np.float32)
+            dists = np.hypot(diff[:, :, 0], diff[:, :, 1])
+            flat_idx = int(np.argmin(dists))
+            ci, mi = divmod(flat_idx, len(m_pts))
+            best_dist = float(dists[ci, mi])
+            if best_dist > max_gap or best_dist < 1.5:
+                if best_dist < 1.5:
+                    connected_mask[labels == lbl] = 255
+                continue
+
+            p1 = (int(c_pts[ci][0]), int(c_pts[ci][1]))
+            p2 = (int(m_pts[mi][0]), int(m_pts[mi][1]))
+
+            should_bridge = best_dist <= 34.0
+            if not should_bridge:
+                n_samples = max(8, int(best_dist))
+                xs = np.clip(np.round(np.linspace(p1[0], p2[0], n_samples)).astype(int), 0, w - 1)
+                ys = np.clip(np.round(np.linspace(p1[1], p2[1], n_samples)).astype(int), 0, h - 1)
+                band_mins = []
+                for sx, sy in zip(xs, ys):
+                    y0, y1 = max(0, sy - 2), min(h, sy + 3)
+                    x0, x1 = max(0, sx - 2), min(w, sx + 3)
+                    band_mins.append(float(np.min(gray[y0:y1, x0:x1])))
+                dark_frac = float(np.mean(np.array(band_mins) < 165.0))
+                if dark_frac >= 0.45:
+                    should_bridge = True
+
+            if should_bridge:
+                cv2.line(bridged, p1, p2, 255, 3, cv2.LINE_AA)
+                cv2.line(connected_mask, p1, p2, 255, 3, cv2.LINE_AA)
+                connected_mask[labels == lbl] = 255
+
+        return bridged
 
     @staticmethod
     def _estimate_border_median(gray: ImageArray) -> float:
