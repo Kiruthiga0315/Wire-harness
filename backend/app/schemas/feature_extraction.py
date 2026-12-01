@@ -129,16 +129,54 @@ class GeometricFeatures(BaseModel):
     pairwise_feature_distances: list[PairwiseDistance] = Field(default_factory=list)
 
 
+class TerminalFeature(BaseModel):
+    id: str
+    label: str = "terminal"
+    bounding_box: BoundingBox
+    center_x: int
+    center_y: int
+    is_individual_pin: bool = False
+    parent_connector_id: str | None = None
+    associated_endpoint_id: str | None = None
+    associated_branch_id: str | None = None
+    is_uncertain: bool = False
+    source: Literal["OPENCV", "YOLO"] = "OPENCV"
+    confidence: float = 0.0
+
+
+class ConnectorFeature(BaseModel):
+    id: str
+    label: str = "connector"
+    bounding_box: BoundingBox
+    center_x: int
+    center_y: int
+    pin_ids: list[str] = Field(default_factory=list)
+    is_uncertain: bool = False
+    source: Literal["OPENCV", "YOLO"] = "OPENCV"
+    confidence: float = 0.0
+
+
+class NoiseCleaningSummary(BaseModel):
+    removed_noise_blobs: int = 0
+    removed_skeleton_spurs: int = 0
+    preserved_uncertain_components: int = 0
+
+
 class FeatureVisualizations(BaseModel):
-    # 10 Diagnostic Engineering Views
+    # Dedicated Feature Extraction Engineering Views
     original_image: str | None = None
     preprocessed_image: str | None = None
     segmentation_overlay: str | None = None
     binary_mask: str | None = None
     isolated_harness: str | None = None
+    cleaned_input_visualization: str | None = None
     contour_visualization: str | None = None
     skeleton_visualization: str | None = None
+    terminal_detection_visualization: str | None = None
+    connector_detection_visualization: str | None = None
     endpoints_junctions_visualization: str | None = None
+    endpoint_detection_visualization: str | None = None
+    junction_detection_visualization: str | None = None
     branch_paths_visualization: str | None = None
     feature_extraction_results: str | None = None
 
@@ -177,11 +215,21 @@ class FeatureExtractionResponse(BaseModel):
     edge_statistics: EdgeStatistics
     contour_information: ContourInformation
     skeleton_features: SkeletonFeatures
+    terminals: list[TerminalFeature] = Field(default_factory=list)
+    connectors: list[ConnectorFeature] = Field(default_factory=list)
+    trunk_branch_ids: list[str] = Field(default_factory=list)
+    noise_cleaning: NoiseCleaningSummary | None = None
     candidate_regions_for_part_id: list[CandidateRegionForPartId] = Field(default_factory=list)
     geometric_features: GeometricFeatures
     visualizations: FeatureVisualizations | None = None
     quality_control: QualityControlSummary | None = None
     model_status: str = "HYBRID_CV_PIPELINE"
+    yolo_available: bool = False
+    yolo_status: str = "YOLO_WEIGHTS_MISSING"
+    yolo_classes: list[str] = Field(
+        default_factory=lambda: ["wire_trunk", "wire_branch", "connector", "terminal_pin", "tape_wrap"]
+    )
+    image_suitability_warning: str | None = None
     processing_time_ms: float
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

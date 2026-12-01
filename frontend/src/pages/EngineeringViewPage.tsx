@@ -16,25 +16,26 @@ import { EngineeringCheckpointEditor } from '../components/EngineeringCheckpoint
 import { ColorInspectionPanel } from '../components/ColorInspectionPanel'
 import { HarnessGraphPanel } from '../components/HarnessGraphPanel'
 import { WireColorIdentificationPanel } from '../components/WireColorIdentificationPanel'
-import { FeatureExtractionPanel } from '../components/FeatureExtractionPanel'
 import { PageHeader } from '../components/PageHeader'
 import { StatusPill } from '../components/StatusPill'
 import { useInspection } from '../context/InspectionContext'
-import { ACTIVE_IMAGE_URL, loadDemoImage, runDemoSegmentation, syncCheckpointsFromGolden } from '../services/api'
+import { ACTIVE_IMAGE_URL, loadDemoImage, runDemoSegmentation, runFeatureExtraction, syncCheckpointsFromGolden } from '../services/api'
 import type { SegmentationResponse } from '../types/engineering'
+import type { FeatureExtractionResponse } from '../types/featureExtraction'
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
 const resultPanels = [
-  { key: 'isolated_harness', title: 'Isolated harness', description: 'Harness isolated from background markings', icon: Beaker },
-  { key: 'binary_mask', title: 'Binary mask', description: 'Cleaned dark-object segmentation', icon: Binary },
-  { key: 'contour_image', title: 'Contour image', description: 'Wire contours in red', icon: Boxes },
-  { key: 'skeleton_image', title: 'Skeleton', description: 'Single-pixel centreline representation', icon: Network },
+  { key: 'isolated_harness', title: 'Isolated Harness', description: 'Harness isolated from background markings', icon: Beaker },
+  { key: 'binary_mask', title: 'Binary Mask', description: 'Clean black-and-white harness segmentation', icon: Binary },
+  { key: 'contour_visualization', title: 'Contour Image', description: 'Wire contours in red', icon: Boxes },
+  { key: 'skeleton_visualization', title: 'Skeleton', description: 'Single-pixel centreline representation', icon: Network },
 ] as const
 
 export function EngineeringViewPage() {
   const { image, activeVersion, syncingActiveImage, uploadActiveImageFile, setImageBlob } = useInspection()
   const [result, setResult] = useState<SegmentationResponse | null>(null)
+  const [featureResult, setFeatureResult] = useState<FeatureExtractionResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [syncingCheckpoints, setSyncingCheckpoints] = useState(false)
@@ -46,15 +47,29 @@ export function EngineeringViewPage() {
   const processImage = useCallback(async (signal?: AbortSignal) => {
     setLoading(true)
     setError(null)
+    setFeatureResult(null)
     try {
-      const response = await runDemoSegmentation(signal)
-      setResult(response)
+      const [segResponse, feResponse] = await Promise.all([
+        runDemoSegmentation(signal),
+        runFeatureExtraction(
+          {
+            canny_low_threshold: 50,
+            canny_high_threshold: 150,
+            min_contour_area: 30.0,
+            curvature_window: 7,
+            generate_visualizations: true,
+          },
+          signal,
+        ),
+      ])
+      setResult(segResponse)
+      setFeatureResult(feResponse)
       // Automatically refresh checkpoints and trigger colour inspection
       setEditorRefreshTrigger((v) => v + 1)
       setColorRefreshTrigger((v) => v + 1)
     } catch (processingError) {
       if (processingError instanceof DOMException && processingError.name === 'AbortError') return
-      setError(processingError instanceof Error ? processingError.message : 'Segmentation failed.')
+      setError(processingError instanceof Error ? processingError.message : 'Feature extraction failed.')
     } finally {
       setLoading(false)
     }
@@ -182,7 +197,7 @@ export function EngineeringViewPage() {
               disabled={loading || syncingActiveImage || syncingCheckpoints}
             >
               <RefreshCw size={18} className={loading || syncingActiveImage ? 'spin' : ''} />
-              {loading ? 'Processing…' : syncingActiveImage ? 'Syncing…' : 'Run segmentation'}
+              {loading ? 'Processing…' : syncingActiveImage ? 'Syncing…' : 'Run Feature Extraction'}
             </button>
           </div>
         }
@@ -254,25 +269,25 @@ export function EngineeringViewPage() {
 
       <section className="engineering-grid engineering-grid--outputs">
         {resultPanels.map(({ key, title, description, icon: Icon }) => {
-          const source = result?.images[key] ?? ''
+          const source = featureResult?.visualizations?.[key] ?? ''
           return (
             <article className="panel engineering-image-card" key={key}>
-              <div className="panel-header"><div><p className="eyebrow">PROCESSING OUTPUT</p><h2>{title}</h2></div><Icon size={21} /></div>
+              <div className="panel-header"><div><p className="eyebrow">FEATURE EXTRACTION OUTPUT</p><h2>{title}</h2></div><Icon size={21} /></div>
               <div className="engineering-image-stage">
                 {source ? (
                   <img
                     src={source}
                     alt={`${title}: ${description}`}
-                    style={{ aspectRatio: `${result?.metrics.image_width ?? 681} / ${result?.metrics.image_height ?? 1584}` }}
+                    style={{ aspectRatio: `${featureResult?.image_dimensions.width ?? result?.metrics.image_width ?? 681} / ${featureResult?.image_dimensions.height ?? result?.metrics.image_height ?? 1584}` }}
                   />
                 ) : (
                   <div className="engineering-loading">
                     <Beaker size={30} className={loading || syncingActiveImage ? 'spin' : ''} />
-                    <span>{syncingActiveImage ? 'SYNCING WORKPIECE…' : loading ? 'PROCESSING IMAGE…' : 'NO OUTPUT'}</span>
+                    <span>{syncingActiveImage ? 'SYNCING WORKPIECE…' : loading ? 'EXTRACTING FEATURES…' : 'NO OUTPUT'}</span>
                   </div>
                 )}
               </div>
-              <footer><span>{description}</span>{result && <small>{result.metrics.image_width} × {result.metrics.image_height} px</small>}</footer>
+              <footer><span>{description}</span>{(featureResult || result) && <small>{featureResult?.image_dimensions.width ?? result?.metrics.image_width} × {featureResult?.image_dimensions.height ?? result?.metrics.image_height} px</small>}</footer>
             </article>
           )
         })}
@@ -283,8 +298,6 @@ export function EngineeringViewPage() {
       <WireColorIdentificationPanel />
 
       <HarnessGraphPanel />
-
-      <FeatureExtractionPanel />
 
       {result && <article className="panel method-panel"><p className="eyebrow">CURRENT METHOD</p><h2>OpenCV feasibility pipeline</h2><p>{result.method}.</p><div className="pipeline-steps"><span>1 · Grayscale</span><span>2 · Gaussian blur</span><span>3 · Inverted Otsu</span><span>4 · Morphological close</span><span>5 · Component cleanup</span><span>6 · Contours</span><span>7 · Skeletonize</span></div><small>{result.disclaimer}</small></article>}
     </>

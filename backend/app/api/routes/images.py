@@ -173,6 +173,7 @@ def get_active_image_metadata() -> dict[str, object]:
 )
 def reset_active_image() -> dict[str, object]:
     record = active_image_service.reset_to_demo()
+    clear_feature_cache()
     return {
         "status": "reset",
         "filename": record.filename,
