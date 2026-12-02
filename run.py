@@ -53,7 +53,7 @@ def validate_setup(backend_python: Path, npm: str) -> None:
     if missing:
         raise RuntimeError(f"Required project file is missing: {', '.join(missing)}")
     test_image = PROJECT_ROOT / "data" / "test_images" / "harness_sample_01.jpeg"
-    if not test_image.is_file():
+    if not test_image.is_file() and not (PROJECT_ROOT / "images_001/001/001_01_board_crop.png").is_file():
         raise RuntimeError("The configured harness test image is missing from data/test_images.")
     if not backend_python.exists():
         raise RuntimeError("Python was not found. Install Python 3.11 or newer and try again.")
