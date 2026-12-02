@@ -173,7 +173,15 @@ class HarnessSegmentationService:
         gray_blur = cv2.GaussianBlur(gray, (3, 3), 0)
 
         border_median_gray = self._estimate_border_median(gray)
-        bg_is_light = border_median_gray > 127.0
+        interior_median_gray = self._estimate_interior_median(gray)
+        # Images of light boards photographed with a dark outer table/frame have a dark
+        # outer border but a bright interior background; prefer interior median there.
+        if abs(interior_median_gray - border_median_gray) > 30.0:
+            bg_is_light = interior_median_gray > 127.0
+            ref_bg_gray = interior_median_gray
+        else:
+            bg_is_light = border_median_gray > 127.0
+            ref_bg_gray = border_median_gray
 
         green_overlay_mask = self._extract_green_overlay_mask(image, hsv)
         if green_overlay_mask is not None:
@@ -189,7 +197,7 @@ class HarnessSegmentationService:
                 hsv=hsv,
                 lab=lab,
                 bg_is_light=bg_is_light,
-                border_median_gray=border_median_gray,
+                border_median_gray=ref_bg_gray,
             )
 
             # Keep pre-filter morphological close tight (<= 3 px) so board stickers
@@ -422,6 +430,16 @@ class HarnessSegmentationService:
         return float(np.median(inset_border))
 
     @staticmethod
+    def _estimate_interior_median(gray: ImageArray) -> float:
+        h, w = gray.shape[:2]
+        y0, y1 = max(0, h // 8), min(h, (7 * h) // 8)
+        x0, x1 = max(0, w // 8), min(w, (7 * w) // 8)
+        interior = gray[y0:y1, x0:x1]
+        if interior.size == 0:
+            return float(np.median(gray))
+        return float(np.median(interior))
+
+    @staticmethod
     def _build_raw_foreground_mask(
         *,
         gray_blur: ImageArray,
@@ -591,10 +609,10 @@ class HarnessSegmentationService:
             by = int(stats[lbl, cv2.CC_STAT_TOP])
             bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
             bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            touches_border = bx == 0 or by == 0 or bx + bw >= w or by + bh >= h
+            touches_border = bx <= 3 or by <= 3 or bx + bw >= w - 3 or by + bh >= h - 3
             is_narrow_border_strip = touches_border and (
-                (bw <= max(10, int(w * 0.02)) and bh >= int(h * 0.30))
-                or (bh <= max(10, int(h * 0.03)) and bw >= int(w * 0.30))
+                (bw <= max(26, int(w * 0.03)) and bh >= int(h * 0.22))
+                or (bh <= max(24, int(h * 0.07)) and bw >= int(w * 0.28))
             )
             if is_narrow_border_strip:
                 border_strip_labels.add(lbl)

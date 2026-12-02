@@ -10,6 +10,7 @@ import { GoldenReferencePage } from './pages/GoldenReferencePage'
 import { LiveInspectionPage } from './pages/LiveInspectionPage'
 import { ModelsPage } from './pages/ModelsPage'
 import { ReportsPage } from './pages/ReportsPage'
+import { WireTracingPage } from './pages/WireTracingPage'
 
 export default function App() {
   return (
@@ -25,6 +26,7 @@ export default function App() {
           <Route path="checkpoints" element={<GoldenReferencePage />} />
           <Route path="golden" element={<GoldenReferencePage />} />
           <Route path="measurements" element={<GoldenInspectionPage />} />
+          <Route path="wire-tracing" element={<WireTracingPage />} />
           <Route path="calibration" element={<GoldenReferencePage />} />
           <Route path="history" element={<ComingSoonPage title="Inspection History" description="Search and revisit complete historical inspection evidence." />} />
           <Route path="settings" element={<ComingSoonPage title="System Settings" description="Configure local station preferences and future integrations." />} />

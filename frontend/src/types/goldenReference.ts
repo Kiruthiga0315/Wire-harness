@@ -37,6 +37,11 @@ export interface GoldenCheckpoint {
   confidence: number
   status: 'CONFIRMED' | 'NEEDS_CONFIRMATION' | 'REVIEW'
   notes: string
+  length_px?: number
+  straight_distance_px?: number
+  connected_to?: string | null
+  bend_count?: number
+  tortuosity?: number
 }
 
 export interface GoldenReferenceConfig {

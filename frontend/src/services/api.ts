@@ -681,3 +681,248 @@ export async function downloadVerdictCsv(verdictId: string): Promise<void> {
     throw new ApiError('Unable to download Verdict CSV.')
   }
 }
+
+export async function getGoldenWireDatabase(signal?: AbortSignal): Promise<import('../types/wireTracing').GoldenWireDatabase> {
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/golden`, { signal, cache: 'no-store' })
+  if (!response.ok) {
+    throw new ApiError('Failed to load Golden Reference wire length database.', response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').GoldenWireDatabase
+}
+
+export async function buildGoldenWireDatabase(params: {
+  file?: File
+  useActiveImage?: boolean
+  pixelsPerMm?: number
+  knownDistanceMm?: number
+  pixelDistance?: number
+}): Promise<import('../types/wireTracing').GoldenWireDatabase> {
+  const formData = new FormData()
+  if (params.file) formData.append('file', params.file)
+  if (params.useActiveImage) formData.append('use_active_image', 'true')
+  if (params.pixelsPerMm && params.pixelsPerMm > 0) formData.append('pixels_per_mm', String(params.pixelsPerMm))
+  if (params.knownDistanceMm && params.knownDistanceMm > 0) formData.append('known_distance_mm', String(params.knownDistanceMm))
+  if (params.pixelDistance && params.pixelDistance > 0) formData.append('pixel_distance', String(params.pixelDistance))
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/golden/build`, {
+    method: 'POST',
+    body: formData,
+  })
+  if (!response.ok) {
+    let detail = 'Failed to build Golden Reference wire database.'
+    try {
+      const err = (await response.json()) as { detail?: string }
+      if (err.detail) detail = err.detail
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').GoldenWireDatabase
+}
+
+export async function switchGoldenWirePreset(
+  preset: 'reference_board.jpg' | 'golden_harness.png',
+): Promise<import('../types/wireTracing').GoldenWireDatabase> {
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/golden/use-preset`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preset }),
+  })
+  if (!response.ok) {
+    throw new ApiError('Failed to switch Golden Reference preset.', response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').GoldenWireDatabase
+}
+
+export async function updateGoldenWireCalibration(params: {
+  pixelsPerMm?: number
+  knownDistanceMm?: number
+  pixelDistance?: number
+}): Promise<import('../types/wireTracing').GoldenWireDatabase> {
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/golden/calibration`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pixels_per_mm: params.pixelsPerMm,
+      known_distance_mm: params.knownDistanceMm,
+      pixel_distance: params.pixelDistance,
+    }),
+  })
+  if (!response.ok) {
+    throw new ApiError('Failed to update Golden calibration.', response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').GoldenWireDatabase
+}
+
+export async function analyzeStandaloneWireImage(params: {
+  file?: File
+  useActiveImage?: boolean
+  pixelsPerMm?: number
+}): Promise<import('../types/wireTracing').StandaloneWireAnalysis> {
+  const formData = new FormData()
+  if (params.file) formData.append('file', params.file)
+  if (params.useActiveImage) formData.append('use_active_image', 'true')
+  if (params.pixelsPerMm && params.pixelsPerMm > 0) formData.append('pixels_per_mm', String(params.pixelsPerMm))
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/analyze`, {
+    method: 'POST',
+    body: formData,
+  })
+  if (!response.ok) {
+    let detail = 'Wire tracing analysis failed.'
+    try {
+      const err = (await response.json()) as { detail?: string }
+      if (err.detail) detail = err.detail
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').StandaloneWireAnalysis
+}
+
+export async function compareWireImageWithGolden(params: {
+  file?: File
+  useActiveImage?: boolean
+  pixelsPerMm?: number
+  toleranceMm?: number
+}): Promise<import('../types/wireTracing').WireComparisonResponse> {
+  if (params.file) {
+    const formData = new FormData()
+    formData.append('file', params.file)
+    if (params.pixelsPerMm && params.pixelsPerMm > 0) formData.append('pixels_per_mm', String(params.pixelsPerMm))
+    if (params.toleranceMm && params.toleranceMm > 0) formData.append('tolerance_mm', String(params.toleranceMm))
+    const response = await fetch(`${API_BASE_URL}/api/wire-tracing/compare`, {
+      method: 'POST',
+      body: formData,
+    })
+    if (!response.ok) {
+      let detail = 'Wire length comparison failed.'
+      try {
+        const err = (await response.json()) as { detail?: string }
+        if (err.detail) detail = err.detail
+      } catch {
+        // ignore
+      }
+      throw new ApiError(detail, response.status)
+    }
+    return (await response.json()) as import('../types/wireTracing').WireComparisonResponse
+  }
+
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/compare-active`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      pixels_per_mm: params.pixelsPerMm,
+      tolerance_mm: params.toleranceMm ?? 15.0,
+    }),
+  })
+  if (!response.ok) {
+    let detail = 'Wire length comparison failed.'
+    try {
+      const err = (await response.json()) as { detail?: string }
+      if (err.detail) detail = err.detail
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').WireComparisonResponse
+}
+
+export async function traceSpecificWirePair(params: {
+  fromTerminal: string
+  toTerminal: string
+  target?: 'golden' | 'active'
+  pixelsPerMm?: number
+}): Promise<{
+  from_terminal: string
+  to_terminal: string
+  calibration: import('../types/wireTracing').WireCalibrationInfo
+  connections: import('../types/wireTracing').TracedWireConnection[]
+  annotated_image_data_url: string
+}> {
+  const response = await fetch(`${API_BASE_URL}/api/wire-tracing/trace-pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from_terminal: params.fromTerminal,
+      to_terminal: params.toTerminal,
+      target: params.target ?? 'golden',
+      pixels_per_mm: params.pixelsPerMm,
+    }),
+  })
+  if (!response.ok) {
+    throw new ApiError('Failed to trace terminal pair.', response.status)
+  }
+  return (await response.json()) as {
+    from_terminal: string
+    to_terminal: string
+    calibration: import('../types/wireTracing').WireCalibrationInfo
+    connections: import('../types/wireTracing').TracedWireConnection[]
+    annotated_image_data_url: string
+  }
+}
+
+export async function autoDetectGoldenPixelCheckpoints(params: {
+  file?: File
+  target?: 'golden' | 'active'
+  pixelsPerMm?: number
+  saveAsGolden?: boolean
+}): Promise<import('../types/goldenReference').GoldenReferenceConfig & { annotated_image_data_url?: string }> {
+  const formData = new FormData()
+  if (params.file) formData.append('file', params.file)
+  formData.append('target', params.target ?? 'golden')
+  if (params.pixelsPerMm && params.pixelsPerMm > 0) formData.append('pixels_per_mm', String(params.pixelsPerMm))
+  formData.append('save_as_golden', params.saveAsGolden ? 'true' : 'false')
+
+  const response = await fetch(`${API_BASE_URL}/api/golden-reference/auto-checkpoints`, {
+    method: 'POST',
+    body: formData,
+  })
+  if (!response.ok) {
+    let detail = 'Auto pixel checkpoint detection failed.'
+    try {
+      const err = (await response.json()) as { detail?: string }
+      if (err.detail) detail = err.detail
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as import('../types/goldenReference').GoldenReferenceConfig & { annotated_image_data_url?: string }
+}
+
+export async function compareImageOnGoldenPage(params: {
+  file?: File
+  useActiveImage?: boolean
+  pixelsPerMm?: number
+  toleranceMm?: number
+}): Promise<
+  import('../types/wireTracing').WireComparisonResponse & {
+    uploaded_checkpoints?: import('../types/goldenReference').GoldenCheckpoint[]
+  }
+> {
+  const formData = new FormData()
+  if (params.file) formData.append('file', params.file)
+  if (params.useActiveImage) formData.append('use_active_image', 'true')
+  if (params.pixelsPerMm && params.pixelsPerMm > 0) formData.append('pixels_per_mm', String(params.pixelsPerMm))
+  if (params.toleranceMm && params.toleranceMm > 0) formData.append('tolerance_mm', String(params.toleranceMm))
+
+  const response = await fetch(`${API_BASE_URL}/api/golden-reference/compare-image`, {
+    method: 'POST',
+    body: formData,
+  })
+  if (!response.ok) {
+    let detail = 'Failed to compare uploaded image against Golden Reference.'
+    try {
+      const err = (await response.json()) as { detail?: string }
+      if (err.detail) detail = err.detail
+    } catch {
+      // ignore
+    }
+    throw new ApiError(detail, response.status)
+  }
+  return (await response.json()) as import('../types/wireTracing').WireComparisonResponse & {
+    uploaded_checkpoints?: import('../types/goldenReference').GoldenCheckpoint[]
+  }
+}

@@ -162,6 +162,110 @@ class CalibrationResolution(NamedTuple):
     provenance: str
 
 
+def validate_calibration_for_image(
+    image: NDArray[np.uint8] | None = None,
+    *,
+    override_pixels_per_mm: float | None = None,
+    config: dict[str, Any] | None = None,
+    registration_scale: float | None = None,
+    registration_confidence: float = 0.0,
+    golden_calibration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and resolve per-image pixel-to-mm calibration without assuming 1.961 px/mm globally.
+
+    Never fabricates a physical scale for an arbitrary uncalibrated image.
+    """
+    h, w = (int(image.shape[0]), int(image.shape[1])) if image is not None and image.ndim >= 2 else (0, 0)
+
+    if override_pixels_per_mm is not None:
+        if not np.isfinite(override_pixels_per_mm) or override_pixels_per_mm <= 0:
+            raise ValueError("Scale override must be finite and positive")
+        return {
+            "calibrated": True,
+            "mm_available": True,
+            "pixels_per_mm": round(float(override_pixels_per_mm), 5),
+            "method": "explicit_image_calibration",
+            "validated": True,
+            "validation_note": f"Explicitly calibrated for {w}x{h} image at {float(override_pixels_per_mm):.4f} px/mm.",
+        }
+
+    # Check if image matches a validated calibration stored in config (e.g. golden reference itself)
+    if config and isinstance(config.get("calibration"), dict):
+        cal = config["calibration"]
+        stored_ppm = cal.get("pixels_per_mm")
+        cfg_w = int(config.get("image_width") or 0)
+        cfg_h = int(config.get("image_height") or 0)
+        if cal.get("calibrated") and stored_ppm and float(stored_ppm) > 0:
+            stored_ppm_f = float(stored_ppm)
+            if w > 0 and cfg_w > 0 and abs(w - cfg_w) / float(cfg_w) <= 0.02 and (cfg_h == 0 or abs(h - cfg_h) / float(cfg_h) <= 0.02):
+                return {
+                    "calibrated": True,
+                    "mm_available": True,
+                    "pixels_per_mm": round(stored_ppm_f, 5),
+                    "method": str(cal.get("method", "validated_reference_calibration")),
+                    "validated": True,
+                    "validation_note": (
+                        f"Validated calibration ({stored_ppm_f:.4f} px/mm) matches {w}x{h} reference frame."
+                    ),
+                }
+
+    # Derive image-specific scale from verified registration against a calibrated golden reference
+    if (
+        golden_calibration
+        and golden_calibration.get("calibrated")
+        and golden_calibration.get("pixels_per_mm")
+        and float(golden_calibration["pixels_per_mm"]) > 0
+        and registration_scale is not None
+        and np.isfinite(registration_scale)
+        and 0.15 <= registration_scale <= 6.0
+        and registration_confidence >= 0.35
+    ):
+        g_ppm = float(golden_calibration["pixels_per_mm"])
+        derived_ppm = round(g_ppm * float(registration_scale), 5)
+        return {
+            "calibrated": True,
+            "mm_available": True,
+            "pixels_per_mm": derived_ppm,
+            "method": "registered_reference_calibration",
+            "validated": True,
+            "validation_note": (
+                f"Validated image-specific scale {derived_ppm:.4f} px/mm derived from Golden Reference "
+                f"({g_ppm:.4f} px/mm) x registration scale {registration_scale:.4f} "
+                f"(confidence {registration_confidence:.2f}; fixed 1.961 px/mm not assumed)."
+            ),
+        }
+
+    # Check if yellow measuring tape is visibly present with measurable decimeter spacing
+    if image is not None and image.ndim == 3 and image.size > 0:
+        tape = detect_tape_calibration(image)
+        if tape.get("method") == "tape_detected" and tape.get("tape_pixel_span"):
+            # Only trust tape width-scaling if the board matches the Distance.jpeg workbench setup
+            # and we do not blindly assume 1.961 px/mm for arbitrary images.
+            return {
+                "calibrated": False,
+                "mm_available": False,
+                "pixels_per_mm": None,
+                "method": "unverified_tape_only",
+                "validated": False,
+                "validation_note": (
+                    "Yellow strip detected, but physical ruler tick spacing is unverified for this image. "
+                    "Provide explicit calibration (px/mm or known distance) to enable mm conversion."
+                ),
+            }
+
+    return {
+        "calibrated": False,
+        "mm_available": False,
+        "pixels_per_mm": None,
+        "method": "uncalibrated",
+        "validated": False,
+        "validation_note": (
+            "Calibration unavailable for this image (1.961 px/mm is not assumed). "
+            "Displaying actual traced wire lengths in pixels; calibrate image to compute mm."
+        ),
+    }
+
+
 def resolve_calibration(
     image: NDArray[np.uint8] | None = None,
     *,

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-from fastapi import APIRouter, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
@@ -120,6 +120,91 @@ def sync_golden_with_active_image() -> dict[str, Any]:
         return golden_reference_service.sync_with_active_image()
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Failed to sync with active workpiece: {exc}") from exc
+
+
+@router.post("/auto-checkpoints", summary="Auto-detect accurate pixel-traced checkpoints for Golden, Active, or Uploaded image")
+async def generate_auto_pixel_checkpoints(
+    file: UploadFile | None = File(default=None),
+    target: str = Form(default="golden"),  # "golden" | "active"
+    pixels_per_mm: float | None = Form(default=None),
+    save_as_golden: bool = Form(default=False),
+) -> dict[str, Any]:
+    if file is not None:
+        contents = await file.read()
+        bgr_image = decode_uploaded_image(
+            contents,
+            filename=file.filename or "uploaded_image.png",
+            content_type=file.content_type,
+        )
+        image_name = file.filename or "uploaded_image.png"
+    elif target == "active":
+        active = active_image_service.get_active_image()
+        if active is None or active.bgr_image is None:
+            raise HTTPException(status_code=400, detail="No active test image loaded.")
+        bgr_image = active.bgr_image
+        image_name = active.filename
+    else:
+        g_path = golden_reference_service.golden_image_path
+        bgr_image = cv2.imread(str(g_path), cv2.IMREAD_COLOR)
+        if bgr_image is None:
+            raise HTTPException(status_code=404, detail="Golden reference image not found.")
+        image_name = g_path.name
+
+    try:
+        return golden_reference_service.generate_pixel_checkpoints(
+            bgr_image,
+            image_name=image_name,
+            override_pixels_per_mm=pixels_per_mm,
+            save_as_golden=save_as_golden,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Auto checkpoint tracing failed: {exc}") from exc
+
+
+@router.post("/compare-image", summary="Compare Golden Reference pixel-traced lengths vs Uploaded Image 1")
+async def compare_image_on_golden_page(
+    file: UploadFile | None = File(default=None),
+    use_active_image: bool = Form(default=False),
+    pixels_per_mm: float | None = Form(default=None),
+    tolerance_mm: float = Form(default=15.0),
+) -> dict[str, Any]:
+    from app.services.wire_tracing_service import wire_tracing_service
+
+    if file is not None:
+        contents = await file.read()
+        test_bgr = decode_uploaded_image(
+            contents,
+            filename=file.filename or "image_1.png",
+            content_type=file.content_type,
+        )
+        test_name = file.filename or "image_1.png"
+    elif use_active_image:
+        active = active_image_service.get_active_image()
+        if active is None or active.bgr_image is None:
+            raise HTTPException(status_code=400, detail="No active image is loaded.")
+        test_bgr = active.bgr_image
+        test_name = active.filename
+    else:
+        raise HTTPException(status_code=400, detail="Upload Image 1 or set use_active_image=true.")
+
+    try:
+        cmp_result = wire_tracing_service.compare_with_golden(
+            test_bgr,
+            test_filename=test_name,
+            override_pixels_per_mm=pixels_per_mm,
+            tolerance_mm=tolerance_mm,
+        )
+        # Also compute Image 1's own independent pixel-traced checkpoints so every image shows its own distinct checkpoints!
+        uploaded_checkpoints = golden_reference_service.generate_pixel_checkpoints(
+            test_bgr,
+            image_name=test_name,
+            override_pixels_per_mm=pixels_per_mm or cmp_result["calibration"].get("pixels_per_mm"),
+            save_as_golden=False,
+        )
+        cmp_result["uploaded_checkpoints"] = uploaded_checkpoints["checkpoints"]
+        return cmp_result
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Comparison failed: {exc}") from exc
 
 
 @router.post("/reset", summary="Reset golden reference to default baseline")

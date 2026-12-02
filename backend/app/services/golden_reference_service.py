@@ -184,143 +184,164 @@ class GoldenReferenceService:
         self.save_configuration(config)
         return calibration_data
 
-    def sync_with_active_image(self) -> dict[str, Any]:
-        """Synchronize the Golden Reference configuration, image, and checkpoints with the currently active test image."""
-        import math
-        import cv2
-        from app.services.active_image_service import active_image_service
-        from app.services.feature_extraction_service import FeatureExtractionService
-        from app.services.calibration_service import detect_tape_calibration, pixels_per_cm_for_width
+    def generate_pixel_checkpoints(
+        self,
+        image_bgr: Any,
+        *,
+        image_name: str = "active_workpiece.png",
+        override_pixels_per_mm: float | None = None,
+        save_as_golden: bool = False,
+    ) -> dict[str, Any]:
+        """Detect accurate terminals & junctions from image pixels and trace real wire lengths in px/mm."""
+        from app.services.wire_tracing_service import wire_tracing_service
 
-        active = active_image_service.get_active_image()
-        if active is None or active.bgr_image is None:
-            raise RuntimeError("No active test image is loaded to sync with Golden Reference.")
+        h, w = image_bgr.shape[:2]
+        cal_cfg = self.get_configuration() if override_pixels_per_mm is None else None
+        analysis = wire_tracing_service.analyze_image(
+            image_bgr,
+            override_pixels_per_mm=override_pixels_per_mm,
+            config=cal_cfg,
+        )
+        cal = analysis.calibration
+        ppm = float(cal["pixels_per_mm"]) if cal.get("calibrated") and cal.get("pixels_per_mm") else None
 
-        img = active.bgr_image
-        h, w = img.shape[:2]
+        # Map each terminal to its primary traced connection (longest connected segment from that terminal)
+        best_conn_by_terminal: dict[str, Any] = {}
+        for conn in analysis.connections:
+            if conn.actual_path_length_px <= 0:
+                continue
+            for tid in (conn.from_terminal, conn.to_terminal):
+                prev = best_conn_by_terminal.get(tid)
+                if prev is None or conn.actual_path_length_px > prev.actual_path_length_px:
+                    best_conn_by_terminal[tid] = conn
 
-        # 1. Back up baseline golden image if not already backed up
-        baseline_backup = self.data_dir / "golden_harness_baseline.png"
-        if not baseline_backup.exists() and self.golden_image_path.exists():
-            try:
-                baseline_backup.write_bytes(self.golden_image_path.read_bytes())
-            except Exception as e:
-                logger.warning(f"Failed to backup baseline golden image: {e}")
+        checkpoints: list[dict[str, Any]] = []
+        for t in analysis.terminals:
+            conn = best_conn_by_terminal.get(t.terminal_id)
+            length_px = round(conn.actual_path_length_px, 2) if conn else 0.0
+            straight_px = round(conn.straight_distance_px, 2) if conn else 0.0
+            other_tid = (
+                (conn.to_terminal if conn.from_terminal == t.terminal_id else conn.from_terminal)
+                if conn
+                else None
+            )
+            length_mm = round(length_px / ppm, 2) if (ppm and length_px > 0) else None
+            tol_mm = round(max(10.0, length_mm * 0.10), 1) if length_mm is not None else 15.0
+            checkpoints.append(
+                {
+                    "checkpoint_id": f"CP-{t.terminal_id}",
+                    "type": "terminal",
+                    "terminal_id": t.terminal_id,
+                    "node_id": other_tid or "AUTO",
+                    "branch_id": conn.connection_id if conn else None,
+                    "measurement_type": "pixel_traced_wire_length",
+                    "expected_value": length_mm if length_mm is not None else length_px,
+                    "unit": "mm" if length_mm is not None else "px",
+                    "length_px": length_px,
+                    "straight_distance_px": straight_px,
+                    "connected_to": other_tid,
+                    "bend_count": conn.bend_count if conn else 0,
+                    "tortuosity": conn.tortuosity if conn else 1.0,
+                    "tolerance": tol_mm,
+                    "reference_x": int(t.centre_x),
+                    "reference_y": int(t.centre_y),
+                    "roi_width": 40,
+                    "roi_height": 40,
+                    "confidence": float(t.confidence),
+                    "status": "CONFIRMED" if length_px > 0 else "NEEDS_CONFIRMATION",
+                    "notes": (
+                        f"Pixel-traced {t.terminal_id} -> {other_tid}: {length_px:.1f} px"
+                        + (f" ({length_mm:.1f} mm @ {ppm:.4f} px/mm)" if length_mm is not None else " (uncalibrated)")
+                        if conn
+                        else f"Detected terminal {t.terminal_id} at ({t.centre_x}, {t.centre_y})"
+                    ),
+                }
+            )
 
-        # 2. Overwrite / update golden_harness.png with active image
-        golden_png = self.data_dir / "golden_harness.png"
-        cv2.imwrite(str(golden_png), img)
-        self.golden_image_path = golden_png
-
-        # Also backup baseline JSON if not already backed up
-        baseline_json = self.data_dir / "golden_measurements_baseline.json"
-        if not baseline_json.exists() and self.json_path.exists():
-            try:
-                baseline_json.write_bytes(self.json_path.read_bytes())
-            except Exception as e:
-                logger.warning(f"Failed to backup baseline golden json: {e}")
-
-        # 3. Load baseline config to get canonical checkpoints
-        base_cfg = self._default_configuration()
-        if baseline_json.exists():
-            try:
-                with open(baseline_json, "r", encoding="utf-8") as f:
-                    base_cfg = json.load(f)
-            except Exception:
-                pass
-        elif self.json_path.exists():
-            try:
-                with open(self.json_path, "r", encoding="utf-8") as f:
-                    base_cfg = json.load(f)
-            except Exception:
-                pass
-
-        golden_w = float(base_cfg.get("image_width", 1800) or 1800)
-        golden_h = float(base_cfg.get("image_height", 560) or 560)
-
-        scale_x = float(w) / golden_w
-        scale_y = float(h) / golden_h
-        scale_roi = math.sqrt(scale_x * scale_y) if (scale_x > 0 and scale_y > 0) else 1.0
-
-        is_same_scale = abs(scale_x - 1.0) < 0.02 and abs(scale_y - 1.0) < 0.02
-
-        # Extract features for keypoint snapping only when scaling between different dimensions
-        snapping_keypoints: list[tuple[int, int]] = []
-        if not is_same_scale:
-            try:
-                fe = FeatureExtractionService().extract_features(img)
-                snapping_keypoints = [
-                    (ep.x, ep.y) for ep in fe.skeleton_features.endpoint_candidates
-                ] + [
-                    (j.x, j.y) for j in fe.skeleton_features.junction_candidates
-                ]
-            except Exception as exc:
-                logger.warning(f"Feature snapping extraction warning: {exc}")
-
-        # 4. Scale and snap all checkpoints
-        scaled_checkpoints: list[dict[str, Any]] = []
-        for gcp in base_cfg.get("checkpoints", []):
-            cp_copy = dict(gcp)
-            raw_x = gcp.get("reference_x", 0)
-            raw_y = gcp.get("reference_y", 0)
-            if is_same_scale:
-                ref_x = raw_x
-                ref_y = raw_y
-            else:
-                ref_x = int(round(raw_x * scale_x))
-                ref_y = int(round(raw_y * scale_y))
-
-                # Snap to detected skeleton keypoint if within 65px radius
-                if snapping_keypoints:
-                    closest = min(snapping_keypoints, key=lambda p: math.hypot(p[0] - ref_x, p[1] - ref_y))
-                    if math.hypot(closest[0] - ref_x, closest[1] - ref_y) <= 65.0:
-                        ref_x, ref_y = int(closest[0]), int(closest[1])
-
-            cp_copy["reference_x"] = ref_x
-            cp_copy["reference_y"] = ref_y
-            cp_copy["roi_width"] = max(35, min(80, int(round(gcp.get("roi_width", 45) * scale_roi))))
-            cp_copy["roi_height"] = max(35, min(80, int(round(gcp.get("roi_height", 45) * scale_roi))))
-            cp_copy["status"] = "CONFIRMED"
-            scaled_checkpoints.append(cp_copy)
-
-        # 5. Calibration for the new workpiece
-        calib_result = detect_tape_calibration(img)
-        if calib_result.get("pixels_per_cm") and float(calib_result["pixels_per_cm"]) > 0.5:
-            px_per_cm = float(calib_result["pixels_per_cm"])
-            px_per_mm = round(px_per_cm / 10.0, 4)
-        else:
-            px_per_cm = pixels_per_cm_for_width(w)
-            px_per_mm = round(px_per_cm / 10.0, 4)
-
-        new_config: dict[str, Any] = {
+        payload = {
             "model_id": "GOLDEN-HARNESS-REF-001",
-            "model_name": f"Synchronized Reference: {active.filename}",
+            "model_name": f"Pixel-Traced Reference: {image_name}",
             "golden_image": "golden_harness.png",
             "measurement_sheet": "measurement_sheet.png",
             "image_width": w,
             "image_height": h,
             "calibration": {
-                "calibrated": True,
-                "method": calib_result.get("method", "tape_or_proportional"),
-                "known_distance_mm": float(calib_result.get("tape_cm_span", 50.0) or 50.0) * 10.0,
-                "pixel_distance": float(calib_result.get("tape_pixel_span", 500.0) or 500.0),
-                "pixels_per_mm": px_per_mm,
-                "unit": "mm",
+                "calibrated": bool(cal.get("calibrated")),
+                "method": str(cal.get("method", "uncalibrated")),
+                "known_distance_mm": 500.0 if ppm else 0.0,
+                "pixel_distance": round(500.0 * ppm, 1) if ppm else 0.0,
+                "pixels_per_mm": ppm or 0.0,
+                "unit": "mm" if ppm else "px",
+                "validation_note": cal.get("validation_note", ""),
             },
-            "checkpoints": scaled_checkpoints,
+            "checkpoints": checkpoints,
+            "connections": [
+                {
+                    "connection_id": c.connection_id,
+                    "from_terminal": c.from_terminal,
+                    "to_terminal": c.to_terminal,
+                    "actual_path_length_px": c.actual_path_length_px,
+                    "straight_distance_px": c.straight_distance_px,
+                    "actual_length_mm": c.actual_length_mm,
+                    "mm_available": c.mm_available,
+                    "bend_count": c.bend_count,
+                    "tortuosity": c.tortuosity,
+                }
+                for c in analysis.connections
+            ],
+            "annotated_image_data_url": analysis.annotated_image_data_url,
         }
 
-        self.save_configuration(new_config)
+        if save_as_golden:
+            import cv2
 
-        # 6. Also sync the SQLite Checkpoints table for consistency
+            baseline_backup = self.data_dir / "golden_harness_baseline.png"
+            if not baseline_backup.exists() and self.golden_image_path.exists():
+                baseline_backup.write_bytes(self.golden_image_path.read_bytes())
+            golden_png = self.data_dir / "golden_harness.png"
+            cv2.imwrite(str(golden_png), image_bgr)
+            self.golden_image_path = golden_png
+
+            baseline_json = self.data_dir / "golden_measurements_baseline.json"
+            if not baseline_json.exists() and self.json_path.exists():
+                baseline_json.write_bytes(self.json_path.read_bytes())
+
+            save_cfg = {k: v for k, v in payload.items() if k not in ("connections", "annotated_image_data_url")}
+            self.save_configuration(save_cfg)
+            wire_tracing_service.build_golden_database(
+                image_bgr,
+                image_name=image_name,
+                override_pixels_per_mm=ppm,
+                use_checkpoint_ground_truth=False,
+                save_reference_image=True,
+            )
+
+        return payload
+
+    def sync_with_active_image(self) -> dict[str, Any]:
+        """Synchronize the Golden Reference configuration, image, and pixel-traced checkpoints with the active image."""
+        from app.services.active_image_service import active_image_service
+
+        active = active_image_service.get_active_image()
+        if active is None or active.bgr_image is None:
+            raise RuntimeError("No active test image is loaded to sync with Golden Reference.")
+
+        self.generate_pixel_checkpoints(
+            active.bgr_image,
+            image_name=active.filename,
+            save_as_golden=True,
+        )
+
+        # Also sync the SQLite Checkpoints table for consistency
         try:
             from app.core.database import SessionLocal
             from app.services.checkpoint_service import CheckpointService
+
             with SessionLocal() as db:
                 CheckpointService(db).sync_from_golden_reference(
                     model_id="DEMO-HARNESS-001",
                     replace=True,
-                    scale_to_active_image=True,
+                    scale_to_active_image=False,
                 )
         except Exception as exc:
             logger.warning(f"Failed to sync SQLite checkpoints during golden sync: {exc}")
