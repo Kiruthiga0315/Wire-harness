@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
 from app.core.database import check_database_connection, initialize_database
+from app.core.operating_mode import operating_mode_boundary
 from app.core.logging_config import configure_logging
 from app.core.settings import get_settings
 
@@ -47,10 +48,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.middleware("http")(operating_mode_boundary)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_origins,
-    allow_origin_regex=r"https?://.*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -97,6 +97,9 @@ class SkeletonFeatures(BaseModel):
     total_wire_length_pixels: float
     uncalibrated: bool = True
     skeleton_pixel_count: int
+    connected_components: int = 0
+    compact_component_candidates: int = 0
+    unresolved_segments: int = 0
     endpoint_candidates: list[EndpointCandidate] = Field(default_factory=list)
     junction_candidates: list[JunctionCandidate] = Field(default_factory=list)
     branches: list[BranchFeature] = Field(default_factory=list)
@@ -130,6 +133,12 @@ class GeometricFeatures(BaseModel):
 
 
 class FeatureVisualizations(BaseModel):
+    computational_skeleton: str | None = None
+    raw_skeleton: str | None = None
+    directly_segmented_foreground: str | None = None
+    recovered_ridges: str | None = None
+    provisional_components: str | None = None
+    uncertain_support: str | None = None
     # 10 Diagnostic Engineering Views
     original_image: str | None = None
     preprocessed_image: str | None = None
@@ -153,7 +162,7 @@ class QualityControlSummary(BaseModel):
     quality_status: Literal["PASS", "REVIEW", "REJECT"] = Field(
         ..., description="Overall inspection engineering quality status"
     )
-    segmentation_confidence: float = Field(..., description="Confidence score of harness segmentation [0.0, 1.0]")
+    segmentation_confidence: float | None = Field(None, description="Confidence score of harness segmentation [0.0, 1.0]")
     image_quality_status: str = Field("PASS", description="Input image lighting and clarity status")
     detected_components_count: int = Field(..., description="Number of valid harness components segmented")
     endpoints_count: int = Field(..., description="Number of wire termination endpoints detected")
@@ -170,9 +179,33 @@ class FeatureExtractionRequest(BaseModel):
     min_contour_area: float = Field(30.0, ge=1.0)
     curvature_window: int = Field(7, ge=3, le=31)
     generate_visualizations: bool = True
+    preview_max_edge: int | None = Field(default=None, ge=256, le=2400)
+    include_evidence_masks: bool = False
+
+
+class WireColorCandidate(BaseModel):
+    name: str
+    pixel_count: int
+    status: str
 
 
 class FeatureExtractionResponse(BaseModel):
+    analysis_id: str | None = None
+    image_sha256: str | None = None
+    mask_sha256: str | None = None
+    wire_colors: list[WireColorCandidate] = Field(default_factory=list)
+    source_filename: str | None = None
+    acquisition_source: str | None = None
+    operating_mode: str | None = None
+    processing_version: str | None = None
+    model_identity: str | None = None
+    reference_revision: str | None = None
+    measurement_uncertainty: float | None = None
+    processing_state: Literal["FAILED", "REVIEW_REQUIRED", "COMPLETED"] = "REVIEW_REQUIRED"
+    production_release_eligible: Literal[False] = False
+    calibration_status: Literal["UNVALIDATED"] = "UNVALIDATED"
+    checkpoint_projection_status: Literal["NOT_EVALUATED"] = "NOT_EVALUATED"
+    rotation_applied_deg: int = 0
     image_dimensions: ImageDimensions
     edge_statistics: EdgeStatistics
     contour_information: ContourInformation
@@ -182,6 +215,7 @@ class FeatureExtractionResponse(BaseModel):
     visualizations: FeatureVisualizations | None = None
     quality_control: QualityControlSummary | None = None
     model_status: str = "HYBRID_CV_PIPELINE"
+    preview_max_edge: int | None = None
     processing_time_ms: float
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

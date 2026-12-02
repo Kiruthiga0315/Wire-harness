@@ -90,6 +90,9 @@ class WireColorIdentificationService:
         image: ImageArray,
         source_filename: str = "active_image.jpeg",
         harness_mask: ImageArray | None = None,
+        *,
+        mask_is_authoritative: bool = False,
+        include_visuals: bool = True,
     ) -> WireColorIdentificationResponse:
         if image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Expected a 3-channel BGR image")
@@ -115,7 +118,7 @@ class WireColorIdentificationService:
                 if harness_px / (width * height) > 0.45 or table_share_in_mask > 0.35:
                     mask_is_table = True
 
-        if mask_is_table or harness_mask is None or np.sum(harness_mask == 255) == 0:
+        if not mask_is_authoritative and (mask_is_table or np.sum(harness_mask == 255) == 0):
             # Recover true foreground harness on inspection table
             recovered = (~table_pixels & (gray < 192)).astype(np.uint8) * 255
             recovered[:8, :] = 0
@@ -127,7 +130,7 @@ class WireColorIdentificationService:
 
         total_harness_pixels = int(np.sum(harness_mask == 255))
         if total_harness_pixels == 0:
-            return self._empty_response(image, source_filename, 0, 0, width, height)
+            return self._empty_response(image, source_filename, 0, 0, width, height, include_visuals=include_visuals)
 
         # 2. Distance transform to isolate thin wire strands from thick conduit/tape
         dist = cv2.distanceTransform(harness_mask, cv2.DIST_L2, 5)
@@ -168,7 +171,7 @@ class WireColorIdentificationService:
 
         analyzed_wire_pixels = int(np.sum(wire_base_mask))
         if analyzed_wire_pixels == 0:
-            return self._empty_response(image, source_filename, total_harness_pixels, 0, width, height)
+            return self._empty_response(image, source_filename, total_harness_pixels, 0, width, height, include_visuals=include_visuals)
 
         # 4. Strict Colour Classification on visible wire surfaces:
         # --- DARK BLUE (Cyan/Blue overlay) ---
@@ -242,6 +245,10 @@ class WireColorIdentificationService:
         grey_mask = self._clean_mask(grey_raw, cleanup_kernel, min_area=10)
         black_mask = self._clean_mask(black_raw, cleanup_kernel, min_area=8)
 
+        if mask_is_authoritative:
+            for color_mask in (dark_blue_mask, green_mask, grey_mask, black_mask):
+                color_mask[harness_mask == 0] = 0
+
         # Mutually exclusive priority: Chromatic > Grey > Black
         grey_mask[dark_blue_mask > 0] = 0
         grey_mask[green_mask > 0] = 0
@@ -306,52 +313,56 @@ class WireColorIdentificationService:
             description="Identified green insulated wire sections and connector leads.",
         )
 
-        # 7. Extract non-overlapping prominent interactive selection boxes
-        sections = self._extract_non_overlapping_sections(
-            image=image,
-            hsv=hsv,
-            lab=lab,
-            details=[blue_detail, grey_detail, black_detail, green_detail],
-            total_wire_pixels=analyzed_wire_pixels,
-        )
+        sections = []
+        color_masks = {}
+        overlay_image = None
+        if include_visuals:
+            # 7. Extract non-overlapping prominent interactive selection boxes
+            sections = self._extract_non_overlapping_sections(
+                image=image,
+                hsv=hsv,
+                lab=lab,
+                details=[blue_detail, grey_detail, black_detail, green_detail],
+                total_wire_pixels=analyzed_wire_pixels,
+            )
 
-        # 8. Generate clean annotated composite overlay (for "All wires" view)
-        overlay_image = self._create_clean_overlay(
-            image=image,
-            blue_mask=blue_detail.mask,
-            grey_mask=grey_detail.mask,
-            black_mask=black_detail.mask,
-            green_mask=green_detail.mask,
-            blue_detected=blue_detail.detected,
-            grey_detected=grey_detail.detected,
-            black_detected=black_detail.detected,
-            green_detected=green_detail.detected,
-        )
+            # 8. Generate clean annotated composite overlay (for "All wires" view)
+            overlay_image = self._create_clean_overlay(
+                image=image,
+                blue_mask=blue_detail.mask,
+                grey_mask=grey_detail.mask,
+                black_mask=black_detail.mask,
+                green_mask=green_detail.mask,
+                blue_detected=blue_detail.detected,
+                grey_detected=grey_detail.detected,
+                black_detected=black_detail.detected,
+                green_detected=green_detail.detected,
+            )
 
-        # 9. Generate individual colour overlays directly on the original photo
-        # NEVER return a raw binary mask!
-        color_masks = {
-            "dark_blue": _png_data_url(
-                self._create_single_color_overlay(
-                    image, blue_detail.mask, (255, 140, 0), (255, 210, 60), is_grey=False
-                )
-            ),
-            "grey": _png_data_url(
-                self._create_single_color_overlay(
-                    image, grey_detail.mask, (215, 215, 215), (245, 245, 245), is_grey=True
-                )
-            ),
-            "black": _png_data_url(
-                self._create_single_color_overlay(
-                    image, black_detail.mask, (0, 165, 255), (0, 215, 255), is_grey=False
-                )
-            ),
-            "green": _png_data_url(
-                self._create_single_color_overlay(
-                    image, green_detail.mask, (50, 255, 50), (100, 255, 100), is_grey=False
-                )
-            ),
-        }
+            # 9. Generate individual colour overlays directly on the original photo
+            # NEVER return a raw binary mask!
+            color_masks = {
+                "dark_blue": _png_data_url(
+                    self._create_single_color_overlay(
+                        image, blue_detail.mask, (255, 140, 0), (255, 210, 60), is_grey=False
+                    )
+                ),
+                "grey": _png_data_url(
+                    self._create_single_color_overlay(
+                        image, grey_detail.mask, (215, 215, 215), (245, 245, 245), is_grey=True
+                    )
+                ),
+                "black": _png_data_url(
+                    self._create_single_color_overlay(
+                        image, black_detail.mask, (0, 165, 255), (0, 215, 255), is_grey=False
+                    )
+                ),
+                "green": _png_data_url(
+                    self._create_single_color_overlay(
+                        image, green_detail.mask, (50, 255, 50), (100, 255, 100), is_grey=False
+                    )
+                ),
+            }
 
         colors = [
             WireColorDetail(
@@ -379,8 +390,8 @@ class WireColorIdentificationService:
             total_harness_pixels=total_harness_pixels,
             colors=colors,
             sections=sections,
-            overlay_image=_png_data_url(overlay_image),
-            original_image=_png_data_url(image),
+            overlay_image=_png_data_url(overlay_image) if overlay_image is not None else None,
+            original_image=_png_data_url(image) if include_visuals else None,
             color_masks=color_masks,
             production_ready=False,
             method=(
@@ -751,6 +762,8 @@ class WireColorIdentificationService:
         analyzed_wire_pixels: int,
         width: int,
         height: int,
+        *,
+        include_visuals: bool = True,
     ) -> WireColorIdentificationResponse:
         empty_colors = [
             WireColorDetail(
@@ -774,10 +787,8 @@ class WireColorIdentificationService:
                 ("green", "Green", "#00E676"),
             )
         ]
-        empty_masks = {
-            cid: _png_data_url(image)
-            for cid in ("dark_blue", "grey", "black", "green")
-        }
+        original = _png_data_url(image) if include_visuals else None
+        empty_masks = {cid: original for cid in ("dark_blue", "grey", "black", "green")} if original else {}
         return WireColorIdentificationResponse(
             source_image=source_filename,
             image_width=width,
@@ -786,8 +797,8 @@ class WireColorIdentificationService:
             total_harness_pixels=total_harness_pixels,
             colors=empty_colors,
             sections=[],
-            overlay_image=_png_data_url(image),
-            original_image=_png_data_url(image),
+            overlay_image=original,
+            original_image=original,
             color_masks=empty_masks,
             production_ready=False,
             method="Colour-space thresholding with distance-transform wire isolation",

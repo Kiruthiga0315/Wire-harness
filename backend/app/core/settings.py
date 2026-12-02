@@ -54,6 +54,13 @@ class Settings:
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
 
     @property
+    def operating_mode(self) -> str:
+        mode = os.getenv("OPERATING_MODE", "ENGINEERING").strip().upper()
+        if mode not in {"DEMO", "ENGINEERING", "PRODUCTION"}:
+            raise ValueError("OPERATING_MODE must be DEMO, ENGINEERING or PRODUCTION")
+        return mode
+
+    @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip() for origin in self.frontend_url.split(",") if origin.strip()]
 

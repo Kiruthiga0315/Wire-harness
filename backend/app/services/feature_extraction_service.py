@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import time
 from dataclasses import dataclass
@@ -9,7 +10,6 @@ from typing import Any, Mapping
 import cv2
 import numpy as np
 from numpy.typing import NDArray
-from skimage.morphology import skeletonize
 
 from app.schemas.feature_extraction import (
     BoundingBox,
@@ -29,6 +29,7 @@ from app.schemas.feature_extraction import (
     PairwiseDistance,
     QualityControlSummary,
     SkeletonFeatures,
+    WireColorCandidate,
 )
 from app.services.harness_graph_service import (
     GraphBranch,
@@ -36,31 +37,32 @@ from app.services.harness_graph_service import (
     GraphPoint,
     HarnessGraphResult,
     HarnessGraphService,
+    ordered_centerline,
 )
 from app.services.harness_segmentation_service import (
     HarnessSegmentationResult,
     HarnessSegmentationService,
     ImageArray,
 )
+from app.services.wire_color_service import WireColorIdentificationService
 from app.services.image_preprocessing_service import (
     ImagePreprocessingService,
     image_preprocessing_service,
 )
 
 
-def _encode_image_base64(image: ImageArray, is_mask: bool = False) -> str:
-    """Encode an OpenCV image to base64.
+def _color_preview(image: ImageArray, max_edge: int | None) -> ImageArray:
+    if max_edge is None or image.ndim != 3 or max(image.shape[:2]) <= max_edge:
+        return image
+    height, width = image.shape[:2]
+    factor = max_edge / max(height, width)
+    return cv2.resize(image, (max(1, round(width * factor)), max(1, round(height * factor))), interpolation=cv2.INTER_AREA)
 
-    Uses PNG for 1-bit binary masks to preserve exact pixel values,
-    and high-quality JPEG (85) for color diagnostic visualizations to maintain
-    crisp visual inspection quality while keeping JSON payloads compact (< 1.5MB).
-    """
-    if is_mask or image.ndim == 2:
-        encoded, buf = cv2.imencode(".png", image)
-        mime = "image/png"
-    else:
-        encoded, buf = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        mime = "image/jpeg"
+
+def _encode_image_base64(image: ImageArray, is_mask: bool = False) -> str:
+    """Encode lossless diagnostic visualizations."""
+    encoded, buf = cv2.imencode(".png", image)
+    mime = "image/png"
 
     if not encoded:
         raise RuntimeError("Failed to encode image to base64")
@@ -126,6 +128,7 @@ class FeatureExtractionService:
         self.segmentation_service = segmentation_service or HarnessSegmentationService()
         self.graph_service = graph_service or HarnessGraphService()
         self.preprocessing_service = preprocessing_service or image_preprocessing_service
+        self.wire_color_service = WireColorIdentificationService(segmentation_service=self.segmentation_service)
 
     def extract_features(
         self,
@@ -146,6 +149,7 @@ class FeatureExtractionService:
         # Step 1: Automatic Preprocessing & Quality Assessment
         prep_result = self.preprocessing_service.preprocess(image)
         preprocessed_img = prep_result.preprocessed_image
+        source_frame = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE) if prep_result.rotation_applied_deg == 90 else image
         h, w = preprocessed_img.shape[:2]
         channels = preprocessed_img.shape[2] if preprocessed_img.ndim == 3 else 1
         dimensions = ImageDimensions(width=w, height=h, channels=channels)
@@ -159,24 +163,47 @@ class FeatureExtractionService:
 
         # Step 2: Harness Segmentation
         seg_result: HarnessSegmentationResult | None = None
-        if mask is None:
-            try:
-                seg_result = self.segmentation_service.segment(preprocessed_img)
-                binary_mask = seg_result.binary_mask
-            except Exception as exc:
-                errors.append(f"Segmentation failed: {exc}")
-                binary_mask = np.zeros((h, w), dtype=np.uint8)
-        else:
-            if mask.shape[:2] != (h, w):
-                # Resize provided mask to match preprocessed dimensions if rotated
-                mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-            binary_mask = (mask > 0).astype(np.uint8) * 255
-
-        # Check mask occupancy
-        occupied_ratio = float(cv2.countNonZero(binary_mask)) / float(max(1, h * w))
-        if occupied_ratio < 0.005:
-            errors.append("No wire harness structures detected in segmentation mask.")
-            review_reasons.append("Segmentation mask contains < 0.5% harness pixels")
+        try:
+            if mask is None:
+                seg_result = self.segmentation_service.segment(preprocessed_img, generate_visuals=False)
+                mask = seg_result.binary_mask
+            elif prep_result.rotation_applied_deg == 90:
+                mask = cv2.rotate(mask, cv2.ROTATE_90_CLOCKWISE)
+        except (ValueError, RuntimeError, cv2.error) as exc:
+            errors.append(f"Segmentation failed: {exc}")
+        binary_mask = np.zeros((h, w), dtype=np.uint8)
+        if mask is not None:
+            if mask.shape != (h, w) or not np.isin(mask, (0, 1, 255)).all():
+                errors.append("Expected a binary mask in the processing coordinate frame.")
+            else:
+                binary_mask = (mask > 0).astype(np.uint8) * 255
+        mask_hash = hashlib.sha256(f"{h}x{w}:".encode() + binary_mask.tobytes()).hexdigest()
+        occupied_ratio = np.count_nonzero(binary_mask) / (h * w)
+        if not 0.005 <= occupied_ratio < 0.95:
+            errors.append(f"Segmentation occupancy outside diagnostic bounds: {occupied_ratio:.2%}.")
+        if errors:
+            return FeatureExtractionResponse(
+                image_dimensions=dimensions,
+                mask_sha256=mask_hash if mask is not None else None,
+                rotation_applied_deg=prep_result.rotation_applied_deg,
+                processing_state="FAILED",
+                model_status=seg_result.model_status if seg_result else "SEGMENTATION_UNAVAILABLE",
+                edge_statistics=EdgeStatistics(total_edge_pixels=0, edge_density=0,
+                    boundary_edge_pixels=0, filtered_background_edges=0),
+                contour_information=ContourInformation(total_contours=0,
+                    external_contours_count=0, internal_contours_count=0),
+                skeleton_features=SkeletonFeatures(total_wire_length_pixels=0, skeleton_pixel_count=0),
+                geometric_features=GeometricFeatures(mean_branch_straightness=0,
+                    max_bend_angle_deg=0, total_detected_joints=0, total_detected_terminals=0),
+                visualizations=FeatureVisualizations(
+                    original_image=_encode_image_base64(_color_preview(image, cfg.preview_max_edge)),
+                    preprocessed_image=_encode_image_base64(_color_preview(preprocessed_img, cfg.preview_max_edge)),
+                    binary_mask=_encode_image_base64(binary_mask, is_mask=True) if mask is not None else None,
+                ) if cfg.generate_visualizations else None,
+                preview_max_edge=cfg.preview_max_edge,
+                processing_time_ms=round((time.perf_counter() - started_time) * 1000, 2),
+                warnings=warnings, errors=errors,
+            )
 
         # Step 3: Edge Extraction (Canny + Mask-Gated Background Filtering)
         edge_data = self._extract_edges(
@@ -193,22 +220,37 @@ class FeatureExtractionService:
         )
 
         # Step 5: Skeleton, Centerline Paths & Topology
-        skeleton_bool = skeletonize(binary_mask > 0)
-        skeleton_img = (skeleton_bool.astype(np.uint8)) * 255
-        graph_result = self.graph_service.analyse(binary_mask, base_image=preprocessed_img)
+        graph_result = self.graph_service.analyse(
+            binary_mask, base_image=preprocessed_img,
+            computational_skeleton=seg_result.skeleton_image if seg_result is not None else None,
+            compact_components=seg_result.compact_components if seg_result is not None else None,
+            generate_overlay=False,
+        )
+        skeleton_img = graph_result.skeleton_image
+        skeleton_bool = skeleton_img > 0
 
         # Distance transform for wire width estimation
-        dist_transform = cv2.distanceTransform(binary_mask, cv2.DIST_L2, 5)
+        direct = seg_result.directly_segmented_foreground() if seg_result else binary_mask
+        dist_transform = cv2.distanceTransform(direct, cv2.DIST_L2, 5)
+        excluded_width = seg_result.uncertain_support() if seg_result else None
+        if seg_result is not None and seg_result.compact_components is not None:
+            excluded_width = (seg_result.compact_components if excluded_width is None
+                              else cv2.bitwise_or(excluded_width, seg_result.compact_components))
 
         ordered_branches = self._trace_branch_paths(
             skeleton_bool,
             graph_result.nodes,
             graph_result.branches,
             dist_transform=dist_transform,
+            excluded_width=excluded_width,
             curvature_window=cfg.curvature_window,
         )
 
-        # Step 6: Crossing vs. Electrical Joint Discrimination
+        unresolved_paths = len(graph_result.branches) - len(ordered_branches)
+        if unresolved_paths:
+            review_reasons.append(f"{unresolved_paths} skeleton components lack a unique continuous branch path.")
+
+        # Step 6: Visual crossing candidates
         junction_candidates = self._classify_junctions(
             graph_result.nodes,
             ordered_branches,
@@ -242,17 +284,17 @@ class FeatureExtractionService:
         )
 
         # Quality Control Status Evaluation
-        seg_conf = seg_result.segmentation_confidence if seg_result else 0.85
+        seg_conf = seg_result.segmentation_confidence if seg_result else None
         if prep_result.quality_metrics.quality_status == "REJECT" or occupied_ratio < 0.005:
             qc_status = "REJECT"
-        elif prep_result.quality_metrics.quality_status == "REVIEW" or len(uncertain_junctions) > 0 or seg_conf < 0.70:
+        elif prep_result.quality_metrics.quality_status == "REVIEW" or len(uncertain_junctions) > 0 or not ordered_branches or graph_result.unresolved_segment_count > 0 or unresolved_paths:
             qc_status = "REVIEW"
         else:
             qc_status = "PASS"
 
         qc_summary = QualityControlSummary(
             quality_status=qc_status,
-            segmentation_confidence=round(seg_conf, 2),
+            segmentation_confidence=seg_conf,
             image_quality_status=prep_result.quality_metrics.quality_status,
             detected_components_count=contour_data.contours_info.total_contours,
             endpoints_count=len(endpoint_candidates),
@@ -276,7 +318,7 @@ class FeatureExtractionService:
                 image,
                 preprocessed_img,
                 binary_mask,
-                seg_result.isolated_harness_image if seg_result and seg_result.isolated_harness_image is not None else None,
+                source_frame,
                 edge_data,
                 contour_data,
                 skeleton_img,
@@ -284,7 +326,20 @@ class FeatureExtractionService:
                 junction_candidates,
                 ordered_branches,
                 candidate_rois,
+                preview_max_edge=cfg.preview_max_edge,
             )
+            if seg_result is not None and seg_result.raw_skeleton is not None:
+                visualizations.raw_skeleton = _encode_image_base64(seg_result.raw_skeleton, is_mask=True)
+            if cfg.include_evidence_masks and seg_result is not None:
+                layers = {
+                    "directly_segmented_foreground": direct,
+                    "recovered_ridges": seg_result.recovered_pixels,
+                    "provisional_components": seg_result.compact_components,
+                    "uncertain_support": seg_result.uncertain_support(),
+                }
+                for name, layer in layers.items():
+                    if layer is not None:
+                        setattr(visualizations, name, _encode_image_base64(layer, is_mask=True))
 
         branch_schemas = [
             BranchFeature(
@@ -307,16 +362,29 @@ class FeatureExtractionService:
             total_wire_length_pixels=round(graph_result.total_wire_length_pixels, 2),
             uncalibrated=True,
             skeleton_pixel_count=int(np.count_nonzero(skeleton_bool)),
+            connected_components=graph_result.connected_components,
+            compact_component_candidates=sum(node.node_type == "COMPONENT_CANDIDATE" for node in graph_result.nodes),
+            unresolved_segments=graph_result.unresolved_segment_count,
             endpoint_candidates=endpoint_candidates,
             junction_candidates=junction_candidates,
             branches=branch_schemas,
         )
 
-        elapsed_ms = (time.perf_counter() - started_time) * 1000.0
-        model_status_str = seg_result.model_status if seg_result else "HYBRID_CV_PIPELINE"
+        model_status_str = seg_result.model_status if seg_result else "PROVIDED_MASK"
+
+        wire_colors = self.wire_color_service.identify_colors(
+            source_frame, harness_mask=binary_mask, mask_is_authoritative=True, include_visuals=False,
+        ).colors
 
         return FeatureExtractionResponse(
             image_dimensions=dimensions,
+            mask_sha256=mask_hash,
+            wire_colors=[
+                WireColorCandidate(name=color.name, pixel_count=color.pixel_count, status=color.status)
+                for color in wire_colors
+            ],
+            rotation_applied_deg=prep_result.rotation_applied_deg,
+            processing_state="COMPLETED" if qc_status == "PASS" else "REVIEW_REQUIRED",
             edge_statistics=edge_data.stats,
             contour_information=contour_data.contours_info,
             skeleton_features=skeleton_features,
@@ -325,7 +393,8 @@ class FeatureExtractionService:
             visualizations=visualizations,
             quality_control=qc_summary,
             model_status=model_status_str,
-            processing_time_ms=round(elapsed_ms, 2),
+            preview_max_edge=cfg.preview_max_edge,
+            processing_time_ms=round((time.perf_counter() - started_time) * 1000, 2),
             warnings=warnings,
             errors=errors,
         )
@@ -485,6 +554,7 @@ class FeatureExtractionService:
         nodes: list[GraphNode] | Mapping[str, GraphNode],
         branches: list[GraphBranch] | Mapping[str, GraphBranch],
         dist_transform: ImageArray | None = None,
+        excluded_width: ImageArray | None = None,
         curvature_window: int = 7,
     ) -> list[OrderedBranchPath]:
         """Order points along each branch path and compute curvature, bend angle, straightness, and wire width."""
@@ -501,13 +571,25 @@ class FeatureExtractionService:
             b_id = branch.branch_id
             src_pt = node_lookup.get(branch.source_node_id, (0, 0))
             tgt_pt = node_lookup.get(branch.target_node_id, (0, 0))
-            raw_pts = getattr(branch, "points", None)
-            if raw_pts and len(raw_pts) >= 2:
-                pts = [(p.x, p.y) if hasattr(p, "x") else (p[0], p[1]) for p in raw_pts]
+            if not branch.points:
+                continue
+            points = [
+                (point.x, point.y) if hasattr(point, "x") else tuple(point)
+                for point in branch.points
+            ]
+            if branch.points_are_ordered:
+                ordered = points
+            elif len(points) == 1:
+                # One residual pixel can legitimately separate two adjacent nodes.
+                ordered = points
             else:
-                pts = [src_pt, tgt_pt]
-
-            ordered = self._order_branch_points(pts)
+                ordered = ordered_centerline(points)
+                if not ordered:
+                    continue
+            if not branch.points_are_ordered and math.dist(ordered[-1], src_pt) < math.dist(ordered[0], src_pt):
+                ordered.reverse()
+            if len(ordered) == 1:
+                ordered = [src_pt, *ordered, tgt_pt]
 
             # Euclidean straight line distance
             dx = float(ordered[-1][0] - ordered[0][0])
@@ -533,7 +615,9 @@ class FeatureExtractionService:
 
             # Wire width estimation via distance transform
             mean_width = 0.0
-            if dist_transform is not None and len(ordered) > 0:
+            if dist_transform is not None and len(ordered) > 0 and not (
+                excluded_width is not None and any(excluded_width[py, px] for px, py in ordered)
+            ):
                 h_dt, w_dt = dist_transform.shape[:2]
                 widths = []
                 for px, py in ordered:
@@ -568,45 +652,6 @@ class FeatureExtractionService:
         return results
 
     @staticmethod
-    def _order_branch_points(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
-        """Order an unordered set of 8-connected skeleton points into a continuous traversal."""
-        if len(points) <= 2:
-            return points
-
-        pts_set = set(points)
-        start = min(points, key=lambda p: (p[0], p[1]))
-
-        ordered: list[tuple[int, int]] = [start]
-        pts_set.remove(start)
-
-        current = start
-        while pts_set:
-            cx, cy = current
-            best_next = None
-            best_dist = 999999.0
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    if dx == 0 and dy == 0:
-                        continue
-                    candidate = (cx + dx, cy + dy)
-                    if candidate in pts_set:
-                        d = math.hypot(dx, dy)
-                        if d < best_dist:
-                            best_dist = d
-                            best_next = candidate
-            if best_next is not None:
-                ordered.append(best_next)
-                pts_set.remove(best_next)
-                current = best_next
-            else:
-                next_nearest = min(pts_set, key=lambda p: math.hypot(p[0] - cx, p[1] - cy))
-                ordered.append(next_nearest)
-                pts_set.remove(next_nearest)
-                current = next_nearest
-
-        return ordered
-
-    @staticmethod
     def _calculate_path_curvature(
         points: list[tuple[int, int]],
         window: int = 7,
@@ -629,8 +674,8 @@ class FeatureExtractionService:
             return 0.0, 0.0
 
         angle_diffs: list[float] = []
-        for i in range(1, len(angles)):
-            diff = abs(angles[i] - angles[i - 1])
+        for i in range(window, len(angles)):
+            diff = abs(angles[i] - angles[i - window])
             if diff > math.pi:
                 diff = 2 * math.pi - diff
             angle_diffs.append(diff)
@@ -641,19 +686,14 @@ class FeatureExtractionService:
         return mean_curv, max_bend_deg
 
     # =========================================================================
-    # 4. Junction Classification: Crossing vs. Joint
+    # 4. Candidate junction geometry
     # =========================================================================
     @staticmethod
     def _classify_junctions(
         nodes: list[GraphNode] | Mapping[str, GraphNode],
         branches: list[OrderedBranchPath],
     ) -> list[JunctionCandidate]:
-        """Discriminate between visual wire overlap crossings vs spliced joints.
-
-        A junction with degree 4 having two opposing pairs of branch vectors (~180 deg)
-        is a simple physical pass-through crossing.
-        Non-orthogonal or degree-3/5+ junctions are true joint candidates or uncertain splices.
-        """
+        """Flag opposing branch directions as a visual crossing candidate."""
         junctions: list[JunctionCandidate] = []
         node_list: list[GraphNode] = list(nodes) if isinstance(nodes, list) else list(nodes.values())
 
@@ -674,6 +714,7 @@ class FeatureExtractionService:
                 diff2 = abs((sorted_ang[3] - sorted_ang[1]) - 180.0)
                 if diff1 < 35.0 and diff2 < 35.0:
                     is_crossing = True
+                    is_uncertain = True
                 else:
                     is_uncertain = True
             elif degree >= 5:
@@ -848,7 +889,7 @@ class FeatureExtractionService:
         raw_original: ImageArray,
         preprocessed_img: ImageArray,
         mask: ImageArray,
-        isolated_harness_img: ImageArray | None,
+        source_frame: ImageArray,
         edge_data: RawEdgeFeatures,
         contour_data: RawContourFeatures,
         skeleton_img: ImageArray,
@@ -856,15 +897,20 @@ class FeatureExtractionService:
         junctions: list[JunctionCandidate],
         branches: list[OrderedBranchPath],
         candidate_rois: list[CandidateRegionForPartId],
+        *,
+        preview_max_edge: int | None = None,
     ) -> FeatureVisualizations:
         """Create 10 distinct, diagnostic Engineering View visualization layers."""
+        def encode_color(image):
+            return _encode_image_base64(_color_preview(image, preview_max_edge))
+
         h, w = preprocessed_img.shape[:2]
 
         # 1. Original Image (Raw upload)
-        vis_original = _encode_image_base64(raw_original)
+        vis_original = encode_color(raw_original)
 
         # 2. Preprocessed Image (Denoised, illumination normalized)
-        vis_preprocessed = _encode_image_base64(preprocessed_img)
+        vis_preprocessed = encode_color(preprocessed_img)
 
         # 3. Segmentation Overlay (Semi-transparent emerald mask over preprocessed workpiece)
         seg_overlay = preprocessed_img.copy()
@@ -874,19 +920,15 @@ class FeatureExtractionService:
             seg_overlay[mask_bool] = (
                 seg_overlay[mask_bool].astype(np.float32) * 0.45 + green_tint * 0.55
             ).astype(np.uint8)
-        vis_seg_overlay = _encode_image_base64(seg_overlay)
+        vis_seg_overlay = encode_color(seg_overlay)
 
         # 4. Binary Harness Mask (Exact 1-bit binary representation: wires white 255, background 0)
         vis_binary_mask = _encode_image_base64(mask, is_mask=True)
 
         # 5. Isolated Harness on White Background (No board markings, text, or lines)
-        if isolated_harness_img is not None:
-            vis_isolated = _encode_image_base64(isolated_harness_img)
-        else:
-            isolated_canvas = np.full_like(preprocessed_img, 255)
-            if np.any(mask_bool):
-                isolated_canvas[mask_bool] = preprocessed_img[mask_bool]
-            vis_isolated = _encode_image_base64(isolated_canvas)
+        isolated_canvas = np.full_like(source_frame, 255)
+        isolated_canvas[mask > 0] = source_frame[mask > 0]
+        vis_isolated = encode_color(isolated_canvas)
 
         # 6. Contour Visualization (External boundaries green, internal voids yellow, bounding boxes)
         contour_canvas = preprocessed_img.copy()
@@ -915,16 +957,16 @@ class FeatureExtractionService:
                 2,
                 cv2.LINE_AA,
             )
-        vis_contour = _encode_image_base64(contour_canvas)
+        vis_contour = encode_color(contour_canvas)
 
         # 7. Skeleton Visualization (1-pixel centerline highlighted on clean dark surface)
-        skel_canvas = np.full((h, w, 3), 28, dtype=np.uint8)
+        skel_canvas = np.full((h, w, 3), 15, dtype=np.uint8)
         dilated_skel = cv2.dilate(
             skeleton_img,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
         )
-        skel_canvas[dilated_skel > 0] = (0, 185, 255)  # Amber centerline
-        vis_skeleton = _encode_image_base64(skel_canvas)
+        skel_canvas[dilated_skel > 0] = (65, 229, 255)  # Amber centerline
+        vis_skeleton = encode_color(skel_canvas)
 
         # 8. Endpoints and Junction Visualization (Green endpoints, Red joints, Orange crossings)
         kp_canvas = preprocessed_img.copy()
@@ -944,7 +986,7 @@ class FeatureExtractionService:
             cv2.circle(kp_canvas, (jc.x, jc.y), 7, j_col, -1, cv2.LINE_AA)
             tag = f"{jc.id}{' (X)' if jc.is_simple_crossing else ''}"
             cv2.putText(kp_canvas, tag, (jc.x + 10, jc.y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, j_col, 1, cv2.LINE_AA)
-        vis_keypoints = _encode_image_base64(kp_canvas)
+        vis_keypoints = encode_color(kp_canvas)
 
         # 9. Branch Paths Visualization (Distinct pseudo-colors per wire branch)
         branch_canvas = preprocessed_img.copy()
@@ -975,7 +1017,7 @@ class FeatureExtractionService:
                     1,
                     cv2.LINE_AA,
                 )
-        vis_branches = _encode_image_base64(branch_canvas)
+        vis_branches = encode_color(branch_canvas)
 
         # 10. Feature Extraction Results (Rich Composite Overlay)
         composite = preprocessed_img.copy()
@@ -1000,7 +1042,7 @@ class FeatureExtractionService:
         cv2.addWeighted(bar, 0.75, composite, 0.25, 0, composite)
         cv2.putText(
             composite,
-            f"HARNESS DIAGNOSTICS: {len(branches)} Branches | {len(endpoints)} Terminals | {len(junctions)} Junctions",
+            f"HARNESS DIAGNOSTICS: {len(branches)} Branches | {len(endpoints)} Endpoint candidates | {len(junctions)} Junction candidates",
             (14, bar_h - 12),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
@@ -1008,13 +1050,13 @@ class FeatureExtractionService:
             1,
             cv2.LINE_AA,
         )
-        vis_composite = _encode_image_base64(composite)
+        vis_composite = encode_color(composite)
 
         # Edge canvas for backward compatibility
         edge_canvas = np.zeros((h, w, 3), dtype=np.uint8)
         edge_canvas[edge_data.filtered_edges > 0] = (30, 30, 160)
         edge_canvas[edge_data.boundary_edges > 0] = (255, 230, 0)
-        vis_edge = _encode_image_base64(edge_canvas)
+        vis_edge = encode_color(edge_canvas)
 
         return FeatureVisualizations(
             original_image=vis_original,
@@ -1024,6 +1066,7 @@ class FeatureExtractionService:
             isolated_harness=vis_isolated,
             contour_visualization=vis_contour,
             skeleton_visualization=vis_skeleton,
+            computational_skeleton=_encode_image_base64(skeleton_img, is_mask=True),
             endpoints_junctions_visualization=vis_keypoints,
             branch_paths_visualization=vis_branches,
             feature_extraction_results=vis_composite,

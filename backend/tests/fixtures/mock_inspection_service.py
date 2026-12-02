@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 from datetime import UTC, datetime
 
 from app.models import Checkpoint, ProductModel
-from app.schemas.inspection import (
+from backend.tests.fixtures.mock_inspection_schema import (
     InspectionBoundingBox,
     MockCheckpointResult,
     MockInspectionResponse,
@@ -116,7 +118,7 @@ class MockInspectionService:
         crop_w = table_crop[2] if table_crop is not None else None
         crop_h = table_crop[3] if table_crop is not None else None
         return MockInspectionResponse(
-            inspection_id=f"DEMO-{now:%Y%m%d-%H%M%S}",
+            inspection_id=f"DEMO-{uuid4()}",
             model_id=model.model_id,
             model_name=model.model_name,
             state="NG" if failed else "PASS",

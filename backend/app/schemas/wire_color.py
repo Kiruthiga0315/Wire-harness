@@ -49,8 +49,8 @@ class WireColorIdentificationResponse(BaseModel):
     total_harness_pixels: int = Field(ge=0)
     colors: list[WireColorDetail]
     sections: list[WireSectionROI] = Field(default_factory=list)
-    overlay_image: str
-    original_image: str
+    overlay_image: str | None
+    original_image: str | None
     color_masks: dict[str, str] = Field(default_factory=dict)
     production_ready: bool = False
     method: str

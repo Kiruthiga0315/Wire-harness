@@ -17,7 +17,8 @@ def test_health_endpoint() -> None:
     payload = response.json()
     assert payload["status"] == "healthy"
     assert payload["database"] == "connected"
-    assert payload["ai_mode"] == "mock"
+    assert payload["camera_mode"] == "UNAVAILABLE"
+    assert payload["production_release_eligible"] is False
 
 
 def test_demo_image_endpoint_preserves_jpeg_content() -> None:

@@ -12,6 +12,30 @@ from skimage.morphology import skeletonize
 from app.services.harness_segmentation_service import ImageArray
 
 
+def ordered_centerline(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Trace one open raster path, suppressing redundant diagonal corner edges."""
+    if len(points) <= 1:
+        return points
+    pixels = set(points)
+    neighbours = {}
+    for x, y in pixels:
+        neighbours[x, y] = [
+            (x + dx, y + dy)
+            for dx, dy in ((-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1))
+            if (x + dx, y + dy) in pixels
+            and not (dx and dy and ((x + dx, y) in pixels or (x, y + dy) in pixels))
+        ]
+    ends = [pixel for pixel, adjacent in neighbours.items() if len(adjacent) == 1]
+    if len(ends) != 2 or any(len(adjacent) > 2 for adjacent in neighbours.values()):
+        return []
+    ordered = [min(ends)]
+    visited = {ordered[0]}
+    while available := [pixel for pixel in neighbours[ordered[-1]] if pixel not in visited]:
+        ordered.append(available[0])
+        visited.add(available[0])
+    return ordered if len(ordered) == len(pixels) else []
+
+
 @dataclass(frozen=True, slots=True)
 class GraphPoint:
     x: int
@@ -31,6 +55,7 @@ class GraphNode:
     point: GraphPoint
     branch_count: int
     branch_orientations: list[BranchOrientation]
+    capture_component: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +68,8 @@ class GraphBranch:
     orientation_degrees: float
     path_length_cm: float = 0.0
     straight_distance_cm: float = 0.0
+    points: tuple[tuple[int, int], ...] = ()
+    points_are_ordered: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +97,7 @@ class BranchPairDistance:
 @dataclass(frozen=True, slots=True)
 class HarnessGraphResult:
     skeleton_image: ImageArray
-    overlay_image: ImageArray
+    overlay_image: ImageArray | None
     endpoints: list[GraphPoint]
     junctions: list[GraphPoint]
     candidate_junction_pixel_count: int
@@ -85,6 +112,7 @@ class HarnessGraphResult:
     total_wire_length_cm: float = 0.0
     extracted_branch_length_cm: float = 0.0
     pixels_per_cm: float = 6.70
+    connected_components: int = 0
 
 
 class HarnessGraphService:
@@ -106,6 +134,10 @@ class HarnessGraphService:
         *,
         base_image: ImageArray | None = None,
         pixels_per_cm: float | None = None,
+        computational_skeleton: ImageArray | None = None,
+        compact_components: ImageArray | None = None,
+        generate_overlay: bool = True,
+        component_aware: bool = True,
     ) -> HarnessGraphResult:
         if binary_mask.ndim != 2:
             raise ValueError("Expected a single-channel binary mask")
@@ -123,7 +155,14 @@ class HarnessGraphService:
                 w = int(binary_mask.shape[1])
                 pixels_per_cm = round(47.70 * (w / 459), 4)
 
-        skeleton_bool = skeletonize(binary_mask > 0)
+        if computational_skeleton is None:
+            skeleton_bool = skeletonize(binary_mask > 0)
+        else:
+            if (computational_skeleton.shape != binary_mask.shape
+                    or np.any((computational_skeleton > 0) & (binary_mask == 0))
+                    or not np.isin(computational_skeleton, (0, 255)).all()):
+                raise ValueError("Computational skeleton must be binary and lie within the mask")
+            skeleton_bool = computational_skeleton > 0
         skeleton = skeleton_bool.astype(np.uint8)
         neighbour_kernel = np.ones((3, 3), dtype=np.uint8)
         neighbour_kernel[1, 1] = 0
@@ -133,20 +172,40 @@ class HarnessGraphService:
             neighbour_kernel,
             borderType=cv2.BORDER_CONSTANT,
         )
+        current_topology = computational_skeleton is not None and component_aware
+        if current_topology:
+            # A diagonal touching an orthogonal neighbour adds no graph edge.
+            padded = np.pad(skeleton_bool, 1)
+            for dy, dx in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                height, width = skeleton.shape
+                diagonal = padded[1 + dy:1 + dy + height, 1 + dx:1 + dx + width]
+                vertical = padded[1 + dy:1 + dy + height, 1:1 + width]
+                horizontal = padded[1:1 + height, 1 + dx:1 + dx + width]
+                neighbour_count -= diagonal & (vertical | horizontal)
         endpoint_mask = skeleton_bool & (neighbour_count == 1)
         junction_candidate_mask = skeleton_bool & (neighbour_count > 2)
 
         endpoints = self._points_from_mask(endpoint_mask)
+        radius = max(2, round(min(binary_mask.shape) * 0.009)) if computational_skeleton is not None else None
+        if not component_aware:
+            compact_components = None
+        if compact_components is not None and (
+            compact_components.shape != binary_mask.shape or np.any((compact_components > 0) & (binary_mask == 0))
+        ):
+            raise ValueError("Component candidate mask must be inside the foreground")
+        compact = (compact_components > 0) if compact_components is not None else np.zeros(skeleton.shape, bool)
+        component_nodes, component_regions = self._local_node_regions(compact, skeleton_bool, compact)
+        occupied = np.zeros(skeleton.shape, bool)
+        for ys, xs, local in component_regions:
+            occupied[ys, xs] |= local
+        junction_candidate_mask &= ~occupied
         junctions, junction_regions = self._cluster_junction_candidates(
-            junction_candidate_mask,
-            skeleton_bool,
+            junction_candidate_mask, skeleton_bool & ~occupied, radius=radius,
         )
         topology = self._measure_topology(
-            skeleton_bool,
-            endpoint_mask,
-            junctions,
-            junction_regions,
-            pixels_per_cm=pixels_per_cm,
+            skeleton_bool, endpoint_mask, junctions, junction_regions,
+            pixels_per_cm=pixels_per_cm, component_nodes=component_nodes,
+            component_regions=component_regions, current_topology=current_topology,
         )
         nodes, branches, terminal_distances, branch_pair_distances, unresolved = topology
 
@@ -155,8 +214,8 @@ class HarnessGraphService:
             skeleton_image,
             nodes=nodes,
             base_image=base_image,
-        )
-        total_wire_px = self._skeleton_length(skeleton_bool)
+        ) if generate_overlay else None
+        total_wire_px = self._skeleton_length(skeleton_bool, suppress_corners=current_topology)
         extracted_branch_px = sum(branch.path_length_pixels for branch in branches)
         return HarnessGraphResult(
             skeleton_image=skeleton_image,
@@ -175,6 +234,7 @@ class HarnessGraphService:
             total_wire_length_cm=round(total_wire_px / pixels_per_cm, 2),
             extracted_branch_length_cm=round(extracted_branch_px / pixels_per_cm, 2),
             pixels_per_cm=round(pixels_per_cm, 4),
+            connected_components=cv2.connectedComponents(skeleton, connectivity=8)[0] - 1,
         )
 
     @staticmethod
@@ -182,42 +242,46 @@ class HarnessGraphService:
         coordinates = np.argwhere(mask)
         return [GraphPoint(x=int(x), y=int(y)) for y, x in coordinates]
 
-    def _cluster_junction_candidates(
-        self,
-        mask: NDArray[np.bool_],
-        skeleton: NDArray[np.bool_],
-    ) -> tuple[list[GraphPoint], list[NDArray[np.bool_]]]:
-        candidate_image = mask.astype(np.uint8)
-        if not np.any(candidate_image):
+    def _cluster_junction_candidates(self, mask, skeleton, radius=None):
+        if not mask.any():
             return [], []
-        diameter = self.junction_cluster_radius * 2 + 1
+        diameter = (radius if radius is not None else self.junction_cluster_radius) * 2 + 1
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (diameter, diameter))
-        expanded = cv2.dilate(candidate_image, kernel, iterations=1)
-        component_count, labels = cv2.connectedComponents(expanded, connectivity=8)
+        expanded = cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        return self._local_node_regions(expanded, skeleton, mask, split_skeleton=radius is not None)
 
-        clusters: list[GraphPoint] = []
-        regions: list[NDArray[np.bool_]] = []
-        candidate_y, candidate_x = np.where(mask)
-        for label in range(1, component_count):
-            belongs_to_cluster = labels[candidate_y, candidate_x] == label
-            if not np.any(belongs_to_cluster):
-                continue
-            x_values = candidate_x[belongs_to_cluster]
-            y_values = candidate_y[belongs_to_cluster]
-            clusters.append(GraphPoint(
-                x=int(round(float(np.mean(x_values)))),
-                y=int(round(float(np.mean(y_values)))),
-            ))
-            regions.append(skeleton & (labels == label))
-        return clusters, regions
+    @staticmethod
+    def _local_node_regions(region, skeleton, representative_pixels, *, split_skeleton=True):
+        """Use local ROIs to avoid scanning a full raster per junction or body."""
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(region.astype(np.uint8), connectivity=8)
+        points, regions = [], []
+        for label in range(1, count):
+            x, y, width, height, _ = stats[label]
+            ys, xs = slice(y, y + height), slice(x, x + width)
+            local = skeleton[ys, xs] & (labels[ys, xs] == label)
+            split_count, split = cv2.connectedComponents(local.astype(np.uint8), connectivity=8) if split_skeleton else (2, local)
+            for index in range(1, split_count):
+                part = split == index
+                y_values, x_values = np.where(part & representative_pixels[ys, xs])
+                if not len(x_values):
+                    continue
+                distances = (x_values - x_values.mean()) ** 2 + (y_values - y_values.mean()) ** 2
+                closest = int(np.argmin(distances))
+                points.append(GraphPoint(x=int(x_values[closest] + x), y=int(y_values[closest] + y)))
+                regions.append((ys, xs, part))
+        return points, regions
 
     def _measure_topology(
         self,
         skeleton: NDArray[np.bool_],
         endpoint_mask: NDArray[np.bool_],
         junctions: list[GraphPoint],
-        junction_regions: list[NDArray[np.bool_]],
+        junction_regions,
         pixels_per_cm: float = 6.70,
+        *,
+        component_nodes,
+        component_regions,
+        current_topology: bool,
     ) -> tuple[
         list[GraphNode],
         list[GraphBranch],
@@ -234,7 +298,15 @@ class HarnessGraphService:
             node_ids.append(f"J{index:03d}")
             node_types.append("JUNCTION")
             node_points.append(point)
-            node_labels[region] = index
+            ys, xs, local = region
+            node_labels[ys, xs][local] = index
+
+        for index, (point, region) in enumerate(zip(component_nodes, component_regions), start=1):
+            node_ids.append(f"C{index:03d}")
+            node_types.append("COMPONENT_CANDIDATE")
+            node_points.append(point)
+            ys, xs, local = region
+            node_labels[ys, xs][local] = len(node_ids)
 
         terminal_count = 0
         for point in self._points_from_mask(endpoint_mask):
@@ -247,7 +319,7 @@ class HarnessGraphService:
             node_labels[point.y, point.x] = len(node_ids)
 
         residual = skeleton & (node_labels == 0)
-        component_count, component_labels = cv2.connectedComponents(
+        component_count, component_labels, residual_stats, _ = cv2.connectedComponentsWithStats(
             residual.astype(np.uint8), connectivity=8
         )
         branches: list[GraphBranch] = []
@@ -255,26 +327,61 @@ class HarnessGraphService:
         neighbour_kernel = np.ones((3, 3), dtype=np.uint8)
 
         for component_label in range(1, component_count):
-            component = component_labels == component_label
-            expanded = cv2.dilate(component.astype(np.uint8), neighbour_kernel, iterations=1) > 0
-            touching_labels = np.unique(node_labels[expanded & (node_labels > 0)])
+            x, y, width, height, _ = residual_stats[component_label]
+            left, top = max(0, x - 1), max(0, y - 1)
+            ys, xs = slice(top, y + height + 1), slice(left, x + width + 1)
+            component = component_labels[ys, xs] == component_label
+            expanded = cv2.dilate(component.astype(np.uint8), neighbour_kernel) > 0
+            local_nodes = node_labels[ys, xs]
+            touching_labels = np.unique(local_nodes[expanded & (local_nodes > 0)])
             if len(touching_labels) != 2:
                 unresolved_segment_count += 1
                 continue
-            source_index, target_index = sorted(int(label) - 1 for label in touching_labels)
+            source, target = (int(label) for label in touching_labels)
+            source_index, target_index = source - 1, target - 1
             source_point = node_points[source_index]
             target_point = node_points[target_index]
-            component_y, component_x = np.where(component)
-            path_length = (
-                self._skeleton_length(component)
-                + self._nearest_distance(source_point, component_x, component_y)
-                + self._nearest_distance(target_point, component_x, component_y)
-            )
+            local_y, local_x = np.where(component)
+            if current_topology:
+                path = ordered_centerline(list(zip(local_x.tolist(), local_y.tolist())))
+                if not path:
+                    unresolved_segment_count += 1
+                    continue
+                limits = lambda point: {
+                    int(value) for value in local_nodes[
+                        max(0, point[1] - 1):point[1] + 2, max(0, point[0] - 1):point[0] + 2
+                    ].ravel() if value
+                }
+                if limits(path[-1]) == {source}:
+                    path.reverse()
+                if len(path) > 1 and (limits(path[0]) != {source} or limits(path[-1]) != {target}):
+                    unresolved_segment_count += 1
+                    continue
+                path_length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+                # Include only actual steps crossing the two node boundaries.
+                boundaries = []
+                for point, label in ((path[0], source), (path[-1], target)):
+                    boundary_y, boundary_x = np.where(local_nodes == label)
+                    distances = np.hypot(boundary_x - point[0], boundary_y - point[1])
+                    closest = int(np.argmin(distances))
+                    path_length += float(distances[closest])
+                    boundaries.append((int(boundary_x[closest]), int(boundary_y[closest])))
+                points = tuple((px + left, py + top) for px, py in [boundaries[0], *path, boundaries[1]])
+            else:
+                component_x, component_y = local_x + left, local_y + top
+                path_length = (
+                    self._skeleton_length(component)
+                    + self._nearest_distance(source_point, component_x, component_y)
+                    + self._nearest_distance(target_point, component_x, component_y)
+                )
+                points = tuple(zip(component_x.tolist(), component_y.tolist()))
             straight_dist = self._point_distance(source_point, target_point)
             branches.append(GraphBranch(
                 branch_id=f"B{len(branches) + 1:03d}",
                 source_node_id=node_ids[source_index],
                 target_node_id=node_ids[target_index],
+                points=points,
+                points_are_ordered=current_topology,
                 path_length_pixels=path_length,
                 straight_distance_pixels=straight_dist,
                 orientation_degrees=self._orientation(source_point, target_point),
@@ -288,29 +395,30 @@ class HarnessGraphService:
             incident[branch.target_node_id].append(branch)
 
         point_by_id = dict(zip(node_ids, node_points))
-        nodes = [GraphNode(
-            node_id=node_id,
-            node_type=node_type,
-            point=point,
-            branch_count=len(incident[node_id]),
-            branch_orientations=[BranchOrientation(
-                branch_id=branch.branch_id,
-                angle_degrees=self._orientation(
-                    point,
-                    point_by_id[
-                        branch.target_node_id
-                        if branch.source_node_id == node_id
-                        else branch.source_node_id
-                    ],
-                ),
-            ) for branch in incident[node_id]],
-        ) for node_id, node_type, point in zip(node_ids, node_types, node_points)]
+        _, capture_labels = cv2.connectedComponents(skeleton.astype(np.uint8), connectivity=8)
+        nodes = []
+        for node_id, node_type, point in zip(node_ids, node_types, node_points):
+            directions = []
+            for branch in incident[node_id]:
+                outbound = branch.source_node_id == node_id
+                other = point_by_id[branch.target_node_id if outbound else branch.source_node_id]
+                if current_topology and len(branch.points) > 1:
+                    path = branch.points if outbound else branch.points[::-1]
+                    step = min(len(path) - 1, max(3, round(min(skeleton.shape) * 0.015)))
+                    angle = self._orientation(GraphPoint(*path[0]), GraphPoint(*path[step]))
+                else:
+                    angle = self._orientation(point, other)
+                directions.append(BranchOrientation(branch_id=branch.branch_id, angle_degrees=angle))
+            nodes.append(GraphNode(
+                node_id=node_id, node_type=node_type, point=point, branch_count=len(incident[node_id]),
+                branch_orientations=directions, capture_component=int(capture_labels[point.y, point.x]),
+            ))
 
         return (
             nodes,
             branches,
-            self._nearest_terminal_distances(nodes, branches, pixels_per_cm=pixels_per_cm),
-            self._branch_pair_distances(nodes, incident, point_by_id, pixels_per_cm=pixels_per_cm),
+            [] if current_topology else self._nearest_terminal_distances(nodes, branches, pixels_per_cm=pixels_per_cm),
+            [] if current_topology else self._branch_pair_distances(nodes, incident, point_by_id, pixels_per_cm=pixels_per_cm),
             unresolved_segment_count,
         )
 
@@ -424,13 +532,16 @@ class HarnessGraphService:
         return results
 
     @staticmethod
-    def _skeleton_length(mask: NDArray[np.bool_]) -> float:
+    def _skeleton_length(mask: NDArray[np.bool_], *, suppress_corners=False) -> float:
         horizontal = np.count_nonzero(mask[:, :-1] & mask[:, 1:])
         vertical = np.count_nonzero(mask[:-1, :] & mask[1:, :])
-        diagonal_down_right = np.count_nonzero(mask[:-1, :-1] & mask[1:, 1:])
-        diagonal_down_left = np.count_nonzero(mask[:-1, 1:] & mask[1:, :-1])
+        down_right = mask[:-1, :-1] & mask[1:, 1:]
+        down_left = mask[:-1, 1:] & mask[1:, :-1]
+        if suppress_corners:
+            down_right &= ~(mask[1:, :-1] | mask[:-1, 1:])
+            down_left &= ~(mask[1:, 1:] | mask[:-1, :-1])
         return float(horizontal + vertical) + float(
-            diagonal_down_right + diagonal_down_left
+            np.count_nonzero(down_right) + np.count_nonzero(down_left)
         ) * math.sqrt(2.0)
 
     @staticmethod

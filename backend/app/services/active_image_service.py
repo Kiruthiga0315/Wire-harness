@@ -16,11 +16,6 @@ from app.services.harness_segmentation_service import ImageArray
 logger = logging.getLogger(__name__)
 
 DEMO_IMAGE_LOGICAL_NAME = "harness_sample_01.jpeg"
-DEMO_IMAGE_CANDIDATES = (
-    DEMO_IMAGE_LOGICAL_NAME,
-    f"{DEMO_IMAGE_LOGICAL_NAME}.jpeg",
-)
-
 CACHE_DATA_FILENAME = ".active_image_cache.dat"
 CACHE_META_FILENAME = ".active_image_cache.json"
 
@@ -33,12 +28,8 @@ def _cache_dir() -> Path:
 
 
 def resolve_demo_image() -> Path | None:
-    test_image_directory = get_settings().project_root / "data" / "test_images"
-    for filename in DEMO_IMAGE_CANDIDATES:
-        candidate = test_image_directory / filename
-        if candidate.is_file():
-            return candidate
-    return None
+    path = get_settings().project_root / "data" / "test_images" / DEMO_IMAGE_LOGICAL_NAME
+    return path if path.is_file() else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +50,7 @@ class ActiveImageService:
         self._lock = threading.Lock()
         self._current_image: ActiveImageRecord | None = None
 
-    def _load_demo_image(self) -> ActiveImageRecord:
+    def load_demo_image(self) -> ActiveImageRecord:
         image_path = resolve_demo_image()
         if image_path is None or not image_path.is_file():
             raise RuntimeError(
@@ -147,7 +138,13 @@ class ActiveImageService:
     def get_active_image(self) -> ActiveImageRecord:
         with self._lock:
             if self._current_image is None:
-                self._current_image = self._load_cached_image() or self._load_demo_image()
+                self._current_image = self._load_cached_image()
+            if self._current_image is None and get_settings().operating_mode == "DEMO":
+                self._current_image = self.load_demo_image()
+            if self._current_image is None or (
+                self._current_image.source == "demo" and get_settings().operating_mode != "DEMO"
+            ):
+                raise FileNotFoundError("No workpiece image is available")
             return self._current_image
 
     def set_uploaded_image(
@@ -196,7 +193,7 @@ class ActiveImageService:
     def reset_to_demo(self) -> ActiveImageRecord:
         with self._lock:
             self._clear_cache()
-            self._current_image = self._load_demo_image()
+            self._current_image = self.load_demo_image()
         logger.info("Active inspection image reset to demo")
         return self._current_image
 

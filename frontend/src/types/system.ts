@@ -8,5 +8,7 @@ export interface HealthResponse {
   database: string
   ai_mode: string
   camera_mode: string
+  operating_mode: "DEMO" | "ENGINEERING" | "PRODUCTION"
+  production_release_eligible: boolean
   timestamp: string
 }

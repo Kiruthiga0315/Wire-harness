@@ -55,19 +55,14 @@ def board_crop_path() -> Path:
 
 
 @pytest.fixture
-def raw_sample_path() -> Path:
-    # 459x1024 unaligned / portrait raw capture
-    for p in [
-        Path("data/test_images/harness_sample_01_raw_459x1024.jpeg"),
-        Path("data/test_images/harness_sample_01_raw.jpeg"),
-        Path("data/test_images/harness_sample_01.jpeg"),
-    ]:
-        if p.exists():
-            from PIL import Image
-            with Image.open(p) as img:
-                if img.size == (459, 1024):
-                    return p
-    pytest.skip("459x1024 test image fixture not found")
+def raw_sample_path(tmp_path: Path) -> Path:
+    """Synthetic unmatched portrait capture for the registration safety test."""
+    image = np.full((1024, 459, 3), 238, dtype=np.uint8)
+    cv2.line(image, (120, 160), (260, 870), (24, 24, 24), 14)
+    cv2.line(image, (199, 560), (340, 390), (35, 35, 35), 7)
+    path = tmp_path / "unregistered_portrait.jpg"
+    assert cv2.imwrite(str(path), image)
+    return path
 
 
 @pytest.fixture
@@ -243,6 +238,14 @@ def test_selected_reference_holds_synthetic_capture(
     assert len(data["reference_configuration"]["checkpoints"]) == 10
     assert data["rule_pack_snapshot"]["msil_tolerances"]["version"] == data["rule_pack_version"]
     assert client.get("/api/rules/verdicts/"+data["verdict_id"]).json() == data
+    verdict_id = data["verdict_id"]
+    assert data["production_release_eligible"] is False
+    assert client.get(f"/api/reports/verdict/{verdict_id}.json").json() == data
+    [listed] = client.get("/api/rules/verdicts").json()
+    assert listed["verdict_id"] == verdict_id
+    assert listed["production_release_eligible"] is False
+    assert listed["operating_mode"] == "DEMO"
+
 
 
 def test_evaluate_upload_active_checkpoints_real_image_yields_hold(

@@ -44,7 +44,7 @@ class StickerInspectionOutcome:
     present: bool
     status: str  # "PRESENT" or "NOT_PRESENT"
     notification: str
-    confidence: float
+    confidence: float | None
     fields: StickerFields
     thumbnail_data_url: str | None = None
 
@@ -53,7 +53,12 @@ class StickerInspectionService:
     """Detects wire harness specification stickers, decodes barcodes, and performs OCR extraction."""
 
     def __init__(self) -> None:
-        self._ocr = RapidOCR() if RapidOCR is not None else None
+        self._ocr = None
+        if RapidOCR is not None:
+            try:
+                self._ocr = RapidOCR()
+            except Exception:
+                logger.exception("OCR initialization failed")
         self._reference_crop_path = get_settings().project_root / "data" / "reference_sticker.png"
         self._reference_portrait_path = get_settings().project_root / "data" / "reference_sticker_portrait.png"
         self._reference_closeup_path = get_settings().project_root / "data" / "reference_sticker_closeup.jpg"
@@ -218,8 +223,8 @@ class StickerInspectionService:
             return StickerInspectionOutcome(
                 present=False,
                 status="NOT_PRESENT",
-                notification="NO STICKER IS PRESENT on this wire harness image.",
-                confidence=1.0,
+                notification="Sticker presence could not be verified in this image.",
+                confidence=None,
                 fields=StickerFields(),
                 thumbnail_data_url=None,
             )
@@ -263,20 +268,6 @@ class StickerInspectionService:
             if batch_match:
                 batch_code = batch_match.group(0)
 
-            if not barcode_val and re.search(r"M883Z[A-Z0-9]+", t_upper):
-                barcode_val = re.search(r"M883Z[A-Z0-9]+", t_upper).group(0)
-
-        # If matched by reference template or blob, fill in known specification details
-        if matched_by_template or matched_by_blob:
-            harness_code = harness_code or "6R5"
-            part_number = part_number or "36650M55Q10"
-            description = description or "HARNESS ASSY, ENG"
-            drawing_number = drawing_number or "DWG 36650-55Q00"
-            serial_number = serial_number or "P34260724-K34F2387423"
-            barcode_val = barcode_val or "M883Z36650M55Q1024072610013"
-            supplier = supplier or "MSWIL"
-            batch_code = batch_code or "YU180501"
-
         # Build thumbnail
         thumbnail_url: str | None = None
         thumb_source = sticker_roi if sticker_roi is not None else image
@@ -308,8 +299,8 @@ class StickerInspectionService:
         return StickerInspectionOutcome(
             present=True,
             status="PRESENT",
-            notification="Sticker detected on wire harness. Specification details successfully extracted.",
-            confidence=round(template_confidence, 2) if matched_by_template else (0.98 if barcode_val else 0.92),
+            notification="Sticker detected on wire harness. Only decoded fields are reported.",
+            confidence=round(template_confidence, 2) if matched_by_template else None,
             fields=fields,
             thumbnail_data_url=thumbnail_url,
         )

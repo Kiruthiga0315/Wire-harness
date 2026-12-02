@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import cv2
@@ -6,13 +7,11 @@ from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 
 from app.services.active_image_service import (
-    DEMO_IMAGE_CANDIDATES,
     DEMO_IMAGE_LOGICAL_NAME,
     active_image_service,
     resolve_demo_image,
 )
 from app.services.cloud_io import UploadedImageValidationError
-from app.api.routes.engineering import clear_feature_cache
 
 router = APIRouter(prefix="/test-images", tags=["Test Images"])
 
@@ -29,7 +28,6 @@ async def upload_active_image(file: UploadFile = File(...)) -> dict[str, object]
             filename=file.filename or "uploaded_image.png",
             content_type=file.content_type,
         )
-        clear_feature_cache()
     except UploadedImageValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -42,6 +40,7 @@ async def upload_active_image(file: UploadFile = File(...)) -> dict[str, object]
         "width": record.width,
         "height": record.height,
         "size": len(record.data),
+        "image_sha256": hashlib.sha256(record.data).hexdigest(),
         "source": record.source,
     }
 
@@ -163,6 +162,7 @@ def get_active_image_metadata() -> dict[str, object]:
         "width": record.width,
         "height": record.height,
         "size": len(record.data),
+        "image_sha256": hashlib.sha256(record.data).hexdigest(),
         "source": record.source,
     }
 

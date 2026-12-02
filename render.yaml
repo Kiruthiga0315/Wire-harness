@@ -9,9 +9,7 @@ services:
         value: 3.11.9
       - key: ENVIRONMENT
         value: production
-      - key: AI_MODE
-        value: mock
-      - key: CAMERA_MODE
-        value: mock
+      - key: OPERATING_MODE
+        value: PRODUCTION
       - key: FRONTEND_URL
         value: https://wire-harness-rho.vercel.app,http://localhost:5173,http://127.0.0.1:5173

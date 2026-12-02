@@ -106,7 +106,7 @@ def test_universal_feature_extraction_end_to_end(feature_extraction_service: Fea
     # 2. Quality Control
     assert response.quality_control is not None
     assert response.quality_control.quality_status in ("PASS", "REVIEW")
-    assert response.quality_control.segmentation_confidence >= 0.70
+    assert response.quality_control.segmentation_confidence is None
     assert response.quality_control.endpoints_count >= 2
 
     # 3. Skeleton & Centerlines
@@ -136,6 +136,8 @@ def test_empty_or_no_harness_triggers_reject_or_review(feature_extraction_servic
     blank_white = np.full((200, 300, 3), 250, dtype=np.uint8)
 
     response = feature_extraction_service.extract_features(blank_white)
-    assert response.quality_control is not None
-    assert response.quality_control.quality_status in ("REVIEW", "REJECT")
-    assert len(response.quality_control.reasons_for_review_or_reject) > 0
+    assert response.processing_state == "FAILED"
+    assert response.errors
+    assert response.visualizations.preprocessed_image
+    assert not response.skeleton_features.branches
+    assert response.production_release_eligible is False

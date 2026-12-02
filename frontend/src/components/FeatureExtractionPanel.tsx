@@ -18,29 +18,29 @@ import {
   TriangleAlert,
   XCircle,
 } from 'lucide-react'
-import { useState } from 'react'
-import { useInspection } from '../context/InspectionContext'
+import { useEffect, useRef, useState } from 'react'
 import { runFeatureExtraction } from '../services/api'
 import type { FeatureExtractionResponse, FeatureVisualizations } from '../types/featureExtraction'
 import { StatusPill } from './StatusPill'
 
 type VisTab = keyof FeatureVisualizations
 
-const VIS_TABS: { key: VisTab; label: string; number: string; icon: typeof Boxes; description: string }[] = [
-  { key: 'feature_extraction_results', number: '10', label: 'Feature Results', icon: Boxes, description: 'Composite engineering view: centerline, contours, keypoints, and Part ID ROIs' },
-  { key: 'original_image', number: '1', label: 'Original Image', icon: Eye, description: 'Raw unmodified input image from inspection camera / upload' },
-  { key: 'preprocessed_image', number: '2', label: 'Preprocessed', icon: Activity, description: 'Non-destructive illumination, contrast, and orientation normalized workpiece' },
-  { key: 'segmentation_overlay', number: '3', label: 'Seg. Overlay', icon: Layers, description: 'Harness segmentation mask alpha-blended over inspection workpiece' },
-  { key: 'binary_mask', number: '4', label: 'Binary Mask', icon: ShieldCheck, description: 'Validated 1-bit binary mask (wires white 255, board & text suppressed to 0)' },
-  { key: 'isolated_harness', number: '5', label: 'Isolated Harness', icon: ImageIcon, description: 'Harness on pure white background with inspection-board text & lines removed' },
-  { key: 'contour_visualization', number: '6', label: 'Contours', icon: Boxes, description: 'External wire boundaries (green), internal voids (yellow), and harness bounding box' },
-  { key: 'skeleton_visualization', number: '7', label: 'Skeleton', icon: Network, description: '1-pixel topological centerline extracted from validated mask' },
-  { key: 'endpoints_junctions_visualization', number: '8', label: 'Endpoints & Junctions', icon: GitBranch, description: 'Terminal endpoints (green), spliced joints (red), and crossings (orange)' },
-  { key: 'branch_paths_visualization', number: '9', label: 'Branch Paths', icon: Sparkles, description: 'Individual ordered wire branches rendered with distinct color coding' },
+const VIS_TABS: { key: VisTab; label: string; icon: typeof Boxes; description: string }[] = [
+  { key: 'feature_extraction_results', label: 'Feature Results', icon: Boxes, description: 'Composite engineering view: centerline, contours, keypoints, and Part ID ROIs' },
+  { key: 'original_image', label: 'Original Image', icon: Eye, description: 'Raw unmodified input image from inspection camera / upload' },
+  { key: 'preprocessed_image', label: 'Preprocessed', icon: Activity, description: 'Non-destructive illumination, contrast, and orientation normalized workpiece' },
+  { key: 'segmentation_overlay', label: 'Seg. Overlay', icon: Layers, description: 'Harness segmentation mask alpha-blended over inspection workpiece' },
+  { key: 'binary_mask', label: 'Binary Mask', icon: ShieldCheck, description: 'Validated 1-bit binary mask (wires white 255, board & text suppressed to 0)' },
+  { key: 'isolated_harness', label: 'Isolated Harness', icon: ImageIcon, description: 'Harness on pure white background with inspection-board text & lines removed' },
+  { key: 'contour_visualization', label: 'Contours', icon: Boxes, description: 'External wire boundaries (green), internal voids (yellow), and harness bounding box' },
+  { key: 'skeleton_visualization', label: 'Skeleton', icon: Network, description: 'High-contrast display of the computational centerline' },
+  { key: 'endpoints_junctions_visualization', label: 'Endpoints & Junctions', icon: GitBranch, description: 'Terminal endpoints (green), joint candidates (red), and crossings (orange)' },
+  { key: 'branch_paths_visualization', label: 'Branch Paths', icon: Sparkles, description: 'Individual ordered wire branches rendered with distinct color coding' },
 ]
 
-export function FeatureExtractionPanel() {
-  const { image } = useInspection()
+export function FeatureExtractionPanel({ imageHash, sourceFilename }: { imageHash: string; sourceFilename: string }) {
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => request.current?.abort(), [])
   const [result, setResult] = useState<FeatureExtractionResponse | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -48,32 +48,33 @@ export function FeatureExtractionPanel() {
   const [sideBySide, setSideBySide] = useState<boolean>(false)
 
   const handleRunExtraction = async () => {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    setResult(null)
     setLoading(true)
     setError(null)
     try {
-      const data = await runFeatureExtraction({
-        canny_low_threshold: 50,
-        canny_high_threshold: 150,
-        min_contour_area: 30.0,
-        curvature_window: 7,
-        generate_visualizations: true,
-      })
+      const data = await runFeatureExtraction(imageHash, controller.signal)
+      if (controller.signal.aborted) return
+      if (data.image_sha256 !== imageHash) throw new Error('The workpiece changed. Reload and retry.')
       setResult(data)
+      setActiveVisTab(data.processing_state === 'FAILED' ? 'preprocessed_image' : 'feature_extraction_results')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Feature extraction failed.')
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Feature extraction failed.')
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }
 
-  const currentImageSrc = result?.visualizations?.[activeVisTab] || result?.visualizations?.combined_overlay || ''
+  const currentImageSrc = result?.visualizations?.[activeVisTab] || ''
   const originalImageSrc = result?.visualizations?.original_image || result?.visualizations?.original_preprocessed || ''
 
   const qc = result?.quality_control
-  const qcStatus = qc?.quality_status || 'PASS'
+  const qcStatus = qc?.quality_status ?? 'NOT EVALUATED'
 
   return (
-    <section className="panel" style={{ marginTop: '24px' }}>
+    <section className="panel engineering-diagnostics" style={{ marginTop: '24px' }}>
       <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <p className="eyebrow" style={{ color: '#0284c7', display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -99,7 +100,16 @@ export function FeatureExtractionPanel() {
         </div>
       </div>
 
-      {/* Model & Architecture Status Banner */}
+      <p>{sourceFilename}</p>
+      <p className="diagnostic-digest"><code>{imageHash}</code></p>
+      {result && <div>
+        <p>{result.operating_mode} · {result.acquisition_source} · {result.processing_state} · Release ineligible</p>
+        <p className="diagnostic-digest">Analysis {result.analysis_id} · {result.processing_version} · Model {result.model_identity ?? "Unavailable"}</p>
+        {result.mask_sha256 && <p className="diagnostic-digest">Mask <code>{result.mask_sha256}</code></p>}
+        <p>Processing rotation {result.rotation_applied_deg}° · Calibration {result.calibration_status} · Checkpoint projection {result.checkpoint_projection_status}</p>
+        <p>Reference revision {result.reference_revision ?? "Unassigned"} · Measurement uncertainty {result.measurement_uncertainty ?? "Unavailable"}</p>
+        {result.errors.map((message) => <p key={message} role="alert">{message}</p>)}
+      </div>}
       {result?.model_status && (
         <div
           style={{
@@ -118,7 +128,7 @@ export function FeatureExtractionPanel() {
             <strong>Segmentation Intelligence:</strong> {result.model_status}
           </span>
           <span style={{ color: '#475569', fontSize: '11px' }}>
-            Confidence: <strong>{( (qc?.segmentation_confidence ?? 0.85) * 100).toFixed(0)}%</strong>
+            Confidence: <strong>{qc?.segmentation_confidence == null ? 'Unavailable' : qc.segmentation_confidence.toFixed(2)}</strong>
           </span>
         </div>
       )}
@@ -165,11 +175,11 @@ export function FeatureExtractionPanel() {
                     QUALITY CONTROL STATUS: {qcStatus}
                   </strong>
                   <span style={{ fontSize: '12px', color: '#64748b' }}>
-                    (Segmentation Confidence: {(qc.segmentation_confidence * 100).toFixed(1)}% | Image: {qc.image_quality_status})
+                    Image quality: {qc.image_quality_status}
                   </span>
                 </div>
                 <div style={{ fontSize: '12px', color: '#475569' }}>
-                  Components: <strong>{qc.detected_components_count}</strong> | Terminals: <strong>{qc.endpoints_count}</strong> | Junctions: <strong>{qc.junction_candidates_count}</strong> | Branches: <strong>{qc.branches_count}</strong>
+                  Components: <strong>{qc.detected_components_count}</strong> | Endpoint candidates: <strong>{qc.endpoints_count}</strong> | Junction candidates: <strong>{qc.junction_candidates_count}</strong> | Branches: <strong>{qc.branches_count}</strong>
                 </div>
               </div>
 
@@ -236,7 +246,7 @@ export function FeatureExtractionPanel() {
               <div style={{ fontSize: '20px', fontWeight: 700, color: '#0f172a' }}>
                 {result.candidate_regions_for_part_id.length} <span style={{ fontSize: '12px', fontWeight: 400 }}>ROIs</span>
               </div>
-              <small style={{ color: '#0284c7', fontSize: '11px' }}>Ready for Part Identification</small>
+              <small style={{ color: '#0284c7', fontSize: '11px' }}>Requires part identification</small>
             </div>
 
             <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>
@@ -250,10 +260,15 @@ export function FeatureExtractionPanel() {
             </div>
           </div>
 
+          {result.wire_colors.length > 0 && <section>
+            <h3>Wire color candidates</h3>
+            <ul>{result.wire_colors.map(color => <li key={color.name}>{color.name} · {color.pixel_count} px · {color.status}</li>)}</ul>
+          </section>}
+
           {/* Visualization Controls Header with Side-by-Side Toggle */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
             <span style={{ fontSize: '13px', fontWeight: 600, color: '#334155' }}>
-              10 Diagnostic Engineering Views:
+              Diagnostic views
             </span>
             <button
               type="button"
@@ -303,9 +318,6 @@ export function FeatureExtractionPanel() {
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  <span style={{ fontSize: '10px', background: isSelected ? '#0284c7' : '#e2e8f0', color: isSelected ? '#fff' : '#64748b', padding: '1px 5px', borderRadius: '10px', fontWeight: 700 }}>
-                    {tab.number}
-                  </span>
                   <Icon size={14} />
                   {tab.label}
                 </button>
@@ -329,65 +341,11 @@ export function FeatureExtractionPanel() {
               {VIS_TABS.find((t) => t.key === activeVisTab)?.description}
             </div>
 
-            {sideBySide ? (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', width: '100%' }}>
-                <div style={{ textAlign: 'center' }}>
-                  <div style={{ color: '#38bdf8', fontSize: '11px', fontWeight: 600, marginBottom: '6px' }}>ORIGINAL WORKPIECE</div>
-                  {originalImageSrc ? (
-                    <img
-                      src={originalImageSrc}
-                      alt="Original"
-                      style={{
-                        width: '100%',
-                        maxHeight: '440px',
-                        objectFit: 'contain',
-                        borderRadius: '4px',
-                        border: '1px solid #334155',
-                      }}
-                    />
-                  ) : (
-                    <div style={{ color: '#64748b', padding: '40px 0' }}>Original image unavailable</div>
-                  )}
-                </div>
-
-                <div style={{ textAlign: 'center' }}>
-                  <div style={{ color: '#38bdf8', fontSize: '11px', fontWeight: 600, marginBottom: '6px' }}>
-                    {VIS_TABS.find((t) => t.key === activeVisTab)?.label.toUpperCase()}
-                  </div>
-                  {currentImageSrc ? (
-                    <img
-                      src={currentImageSrc}
-                      alt={activeVisTab}
-                      style={{
-                        width: '100%',
-                        maxHeight: '440px',
-                        objectFit: 'contain',
-                        borderRadius: '4px',
-                        border: '1px solid #334155',
-                      }}
-                    />
-                  ) : (
-                    <div style={{ color: '#64748b', padding: '40px 0' }}>Visualization unavailable</div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              currentImageSrc ? (
-                <img
-                  src={currentImageSrc}
-                  alt={activeVisTab}
-                  style={{
-                    maxWidth: '100%',
-                    maxHeight: '480px',
-                    objectFit: 'contain',
-                    borderRadius: '4px',
-                    border: '1px solid #334155',
-                  }}
-                />
-              ) : (
-                <div style={{ color: '#64748b', padding: '40px 0' }}>Visualization unavailable for this layer.</div>
-              )
-            )}
+            <div className={sideBySide ? 'diagnostic-comparison' : 'diagnostic-single'}>
+              {sideBySide && <DiagnosticImage key={'original-' + originalImageSrc} src={originalImageSrc} label="Original workpiece" />}
+              <DiagnosticImage key={'active-' + currentImageSrc} src={currentImageSrc}
+                label={VIS_TABS.find(tab => tab.key === activeVisTab)?.label ?? 'Diagnostic image'} />
+            </div>
           </div>
 
           {/* Warnings Banner */}
@@ -526,4 +484,39 @@ export function FeatureExtractionPanel() {
       )}
     </section>
   )
+}
+
+function DiagnosticImage({ src, label }: { src: string; label: string }) {
+  const [zoom, setZoom] = useState(0)
+  const [natural, setNatural] = useState({ width: 0, height: 0 })
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null)
+  return <figure className="diagnostic-image">
+    <figcaption>
+      <strong>{label}</strong>
+      {src && <div className="diagnostic-tools">
+        <label>Zoom <select aria-label="Zoom" value={zoom} onChange={event => setZoom(Number(event.target.value))}>
+          <option value={0}>Fit</option><option value={1}>100%</option>
+          <option value={2}>200%</option><option value={4}>400%</option>
+        </select></label>
+        <a className="button" href={src} download={label.toLowerCase().replaceAll(' ', '-') + '.png'}>Download PNG</a>
+      </div>}
+    </figcaption>
+    {src ? <div className="diagnostic-viewport" aria-label={label + ' image viewport'} tabIndex={0}>
+      <img src={src} alt={label} width={zoom && natural.width ? natural.width * zoom : undefined}
+        className={zoom ? 'diagnostic-native' : 'diagnostic-fit'}
+        onLoad={event => {
+          const image = event.currentTarget
+          setNatural({ width: image.naturalWidth, height: image.naturalHeight })
+        }}
+        onPointerMove={event => {
+          const box = event.currentTarget.getBoundingClientRect()
+          setPoint({
+            x: Math.max(0, Math.min(natural.width - 1, Math.floor((event.clientX - box.left) / box.width * natural.width))),
+            y: Math.max(0, Math.min(natural.height - 1, Math.floor((event.clientY - box.top) / box.height * natural.height))),
+          })
+        }}
+        onPointerLeave={() => setPoint(null)} />
+    </div> : <p>Visualization unavailable.</p>}
+    {natural.width > 0 && <small>{natural.width} × {natural.height} px{point && ` · x ${point.x}, y ${point.y}`}</small>}
+  </figure>
 }

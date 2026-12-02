@@ -1,16 +1,14 @@
 import asyncio
-from collections.abc import Generator
 
 import httpx
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.routes import inspections as inspection_routes
-from app.core.database import Base, get_db, seed_demo_data
+from app.core.database import Base, seed_demo_data
 from app.main import app
 from app.models import Checkpoint, ProductModel
-from app.services.mock_inspection_service import MockInspectionService
+from backend.tests.fixtures.mock_inspection_service import MockInspectionService
 
 
 def make_demo_database() -> tuple[object, sessionmaker[Session]]:
@@ -61,32 +59,12 @@ def test_seeded_demo_recipe_returns_nine_pass_and_three_ng() -> None:
         engine.dispose()  # type: ignore[attr-defined]
 
 
-def test_mock_inspection_api_returns_deterministic_result(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    engine, factory = make_demo_database()
-
-    def override_get_db() -> Generator[Session, None, None]:
-        with factory() as session:
-            yield session
-
-    app.dependency_overrides[get_db] = override_get_db
-    monkeypatch.setattr(inspection_routes, "DEMO_PROCESSING_SECONDS", 0.0)
-
+def test_synthetic_inspection_api_is_retired_in_demo() -> None:
     async def request_inspection() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.post(
-                "/api/inspections/demo/process",
-                json={"model_id": "DEMO-HARNESS-001"},
-            )
+            return await client.post("/api/inspections/demo/process", json={"model_id": "DEMO-HARNESS-001"})
 
-    try:
-        response = asyncio.run(request_inspection())
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["total_checkpoints"] == 12
-        assert payload["passed"] in (8, 9)
-        assert payload["failed"] in (3, 4)
-        assert payload["state"] == "NG"
-    finally:
-        app.dependency_overrides.clear()
-        engine.dispose()  # type: ignore[attr-defined]
+    response = asyncio.run(request_inspection())
+    assert response.status_code == 410
+    assert response.json()["production_release_eligible"] is False

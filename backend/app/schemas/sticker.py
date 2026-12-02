@@ -19,6 +19,6 @@ class StickerInspectionReport(BaseModel):
     present: bool
     status: Literal["PRESENT", "NOT_PRESENT"]
     notification: str
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     fields: StickerFieldData
     thumbnail: str | None = None

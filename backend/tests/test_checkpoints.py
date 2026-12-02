@@ -85,7 +85,7 @@ def test_checkpoint_crud_is_scoped_to_demo_model() -> None:
         test_engine.dispose()
 
 
-def test_sync_checkpoints_from_golden_reference() -> None:
+def test_legacy_reference_overwrite_is_retired() -> None:
     test_engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -115,31 +115,12 @@ def test_sync_checkpoints_from_golden_reference() -> None:
             sync_res = await client.post(
                 "/api/models/DEMO-HARNESS-001/checkpoints/sync-from-golden?replace=true"
             )
-            assert sync_res.status_code == 200
-            checkpoints = sync_res.json()
-            assert len(checkpoints) >= 34
-            # Verify CP-T01 exists and has scaled coordinates
-            cpt01 = next((c for c in checkpoints if c["checkpoint_id"] == "CP-T01"), None)
-            assert cpt01 is not None
-            assert cpt01["category"] == "Terminal"
-            assert cpt01["inspection_type"] == "Length"
-            assert "cm" in (cpt01["expected_value"] or "")
-            assert cpt01["reference_x"] > 0
-            assert cpt01["reference_y"] > 0
-
-            # Verify CP-008 is present for colour inspection
-            cp008 = next((c for c in checkpoints if c["checkpoint_id"] == "CP-008"), None)
-            assert cp008 is not None
-            assert cp008["category"] == "Tape"
-            assert cp008["inspection_type"] == "Colour"
-            assert cp008["expected_value"] == "Blue"
-
-            # Check engineering endpoint alias
+            assert sync_res.status_code == 410
             eng_sync_res = await client.post(
                 "/api/engineering/checkpoints/sync-golden?model_id=DEMO-HARNESS-001"
             )
-            assert eng_sync_res.status_code == 200
-            assert len(eng_sync_res.json()) == len(checkpoints)
+            assert eng_sync_res.status_code == 410
+            assert (await client.get("/api/models/DEMO-HARNESS-001/checkpoints")).json() == []
 
     try:
         asyncio.run(exercise_sync())

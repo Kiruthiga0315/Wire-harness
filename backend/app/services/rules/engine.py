@@ -320,7 +320,12 @@ class RuleEngine:
         config=None,
         override_pixels_per_mm=None,
         execution_mode="inspection",
+        reference_bytes=None,
+        capture_sha256=None,
+        capture_registration=None,
+        capture_actor=None,
     ):
+        from dataclasses import asdict
         cfg = (
             deepcopy(config)
             if config is not None
@@ -335,15 +340,17 @@ class RuleEngine:
             if raw_spec is not None
             else None
         )
-        if (part_no, variant) != (
-            (spec.part_no, spec.variant) if spec else ("YH200502", "YH200502")
-        ):
+        expected_part = (spec.part_no, spec.variant) if spec else (
+            (part_no, part_no) if reference_bytes is not None else ("YH200502", "YH200502")
+        )
+        if (part_no, variant) != expected_part:
             raise ValueError(
                 "Part number or variant does not match selected configuration"
             )
         quality = evaluate_image_quality(image)
         scale = resolve_calibration(
-            image, override_pixels_per_mm=override_pixels_per_mm, config=cfg
+            image if reference_bytes is None else None,
+            override_pixels_per_mm=override_pixels_per_mm, config=cfg,
         )
         vision = VisionEvidence(
             image_quality=quality,
@@ -365,12 +372,21 @@ class RuleEngine:
             reference_revision=config_hash,
             image_hash=image_hash,
         )
+        checkpoint_evidence = (
+            {"registration": "unavailable", "inlier_fraction": None, "marked_image": None,
+             "observations": [], "notes": [], "branches": [], "mask_occupied_percentage": None}
+            if reference_bytes is not None else None
+        )
         try:
             ids = [cp["checkpoint_id"] for cp in vision.checkpoints]
             if len(ids) != len(set(ids)):
                 raise ValueError("Duplicate reference checkpoints")
             inspection = golden_inspection_service.inspect_image(
-                image, override_pixels_per_mm=override_pixels_per_mm, config=cfg
+                image, override_pixels_per_mm=override_pixels_per_mm, config=cfg,
+                **({
+                    "reference_bytes": reference_bytes, "capture_sha256": capture_sha256,
+                    "capture_registration": capture_registration, "capture_actor": capture_actor,
+                } if reference_bytes is not None else {}),
             )
             topology = inspection.topology_summary
             vision.features["reference_hash"] = topology["reference_hash"]
@@ -382,12 +398,33 @@ class RuleEngine:
             context.reference_verified = bool(
                 spec and spec.reference_sha256 == topology["reference_hash"]
             )
-            if (
-                not quality.passed
-                or not topology["graph_nodes"]
-                or not inspection.alignment_confidence
-            ):
-                context.acquisition_issue = "Acquisition, segmentation or registration failed. Check visibility and recapture."
+            if not quality.passed:
+                context.acquisition_issue = "Capture quality requires review. Check lighting, contrast and focus."
+            elif not topology["graph_nodes"]:
+                context.acquisition_issue = "Segmentation did not produce usable topology. Check visibility and recapture."
+            elif not inspection.alignment_confidence:
+                context.acquisition_issue = "Reference registration unavailable. Verify the setup and recapture."
+            if reference_bytes is not None:
+                registered = bool(inspection.alignment_confidence)
+                checkpoint_evidence = {
+                    "registration": "registered" if registered else "unavailable",
+                    "inlier_fraction": inspection.alignment_confidence if registered else None,
+                    "marked_image": inspection.marked_image_data_url if registered else None,
+                    "observations": [
+                        {**asdict(item), "status": "OBSERVED" if item.pixel_observation is not None else "NOT_EVALUATED"}
+                        for item in inspection.results
+                    ] if registered else [],
+                    "notes": [*inspection.summary_notes, *([context.acquisition_issue] if context.acquisition_issue else [])],
+                    "branches": topology["branches"],
+                    "mask_occupied_percentage": topology["occupied_percentage"],
+                    "registration_diagnostics": topology.get("registration_diagnostics"),
+                    "transformation": topology.get("transformation"),
+                    "calibration": topology.get("calibration"),
+                    "projection_rejections": topology.get("projection_rejections", []),
+                    "capture_registration": topology.get("capture_registration"),
+                    "capture_registration_actor": topology.get("capture_registration_actor"),
+                    "processing_stages_ms": topology.get("processing_stages_ms"),
+                }
             if inspection.sticker.get("fields", {}).get("part_number"):
                 from app.services.rules.schemas import Observation
 
@@ -424,6 +461,7 @@ class RuleEngine:
             )
         verdict = self.evaluate_context(context)
         verdict.reference_configuration = cfg
+        verdict.checkpoint_evidence = checkpoint_evidence
         return verdict
 
     @staticmethod

@@ -3,29 +3,24 @@ import {
   Boxes,
   Camera,
   ChartNoAxesCombined,
-  ClipboardCheck,
   FileChartColumn,
   FlaskConical,
   Gauge,
   History,
   Menu,
-  Ruler,
   ScanLine,
   Settings,
-  SlidersHorizontal,
   X,
 } from 'lucide-react'
 import { useState } from 'react'
-import { NavLink, Outlet } from 'react-router-dom'
+import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { StatusPill } from '../components/StatusPill'
 import { useInspection } from '../context/InspectionContext'
 import { useSystemHealth } from '../hooks/useSystemHealth'
 
 const navigation = [
   { label: 'Dashboard', path: '/', icon: Gauge },
-  { label: 'Live Inspection', path: '/live', icon: ScanLine },
-  { label: 'Golden Reference', path: '/checkpoints', icon: ClipboardCheck },
-  { label: 'Golden Inspection', path: '/measurements', icon: Ruler },
+  { label: 'Inspection', path: '/inspection', icon: ScanLine },
   { label: 'Engineering View', path: '/engineering', icon: FlaskConical },
   { label: 'Models / Recipes', path: '/models', icon: Boxes },
   { label: 'Cameras', path: '/cameras', icon: Camera },
@@ -37,6 +32,7 @@ const navigation = [
 export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const { image } = useInspection()
+  const { pathname } = useLocation()
   const { health, loading, error } = useSystemHealth()
   const systemOnline = health?.status === 'healthy'
 
@@ -65,9 +61,9 @@ export function AppShell() {
             </NavLink>
           ))}
         </nav>
-        {image && (
+        {pathname === '/engineering' && image && (
           <div className="sidebar-footer" style={{ borderTop: '1px solid rgba(255,255,255,0.08)', marginBottom: 0 }}>
-            <span className="sidebar-footer-label">ACTIVE TEST IMAGE</span>
+            <span className="sidebar-footer-label">ENGINEERING PREVIEW</span>
             <div style={{ padding: '4px 0' }}>
               <strong style={{ display: 'block', fontSize: '0.82rem', color: '#ffffff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={image.name}>{image.name}</strong>
               <small style={{ color: image.source === 'upload' ? '#56b6ec' : '#35ca7a', fontWeight: 600 }}>{image.source === 'upload' ? 'LOCAL UPLOAD' : 'DEMO SAMPLE'} · SYNCED</small>
@@ -99,7 +95,7 @@ export function AppShell() {
           </div>
           <div className="topbar-status">
             <StatusPill tone={systemOnline ? 'pass' : loading ? 'warning' : 'ng'}>
-              {loading ? 'CONNECTING' : systemOnline ? 'SYSTEM READY' : 'SYSTEM OFFLINE'}
+              {loading ? 'CONNECTING' : systemOnline ? `${health?.operating_mode ?? 'API'} · API ONLINE` : 'SERVICE UNAVAILABLE'}
             </StatusPill>
             <div className="operator"><span>OP</span><div><strong>Operator</strong><small>Development Mode</small></div></div>
           </div>

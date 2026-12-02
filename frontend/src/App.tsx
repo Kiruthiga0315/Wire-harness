@@ -1,15 +1,13 @@
-import { Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes } from 'react-router-dom'
 import { InspectionProvider } from './context/InspectionContext'
 import { AppShell } from './layouts/AppShell'
 import { CamerasPage } from './pages/CamerasPage'
 import { ComingSoonPage } from './pages/ComingSoonPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { EngineeringViewPage } from './pages/EngineeringViewPage'
-import { GoldenInspectionPage } from './pages/GoldenInspectionPage'
-import { GoldenReferencePage } from './pages/GoldenReferencePage'
 import { LiveInspectionPage } from './pages/LiveInspectionPage'
 import { ModelsPage } from './pages/ModelsPage'
-import { ReportsPage } from './pages/ReportsPage'
+import { ReportsPage } from './pages/PersistedReportsPage'
 
 export default function App() {
   return (
@@ -17,16 +15,17 @@ export default function App() {
       <Routes>
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
-          <Route path="live" element={<LiveInspectionPage />} />
+          <Route path="inspection" element={<LiveInspectionPage />} />
+          <Route path="live" element={<Navigate replace to="/inspection" />} />
           <Route path="engineering" element={<EngineeringViewPage />} />
           <Route path="models" element={<ModelsPage />} />
           <Route path="cameras" element={<CamerasPage />} />
           <Route path="reports" element={<ReportsPage />} />
-          <Route path="checkpoints" element={<GoldenReferencePage />} />
-          <Route path="golden" element={<GoldenReferencePage />} />
-          <Route path="measurements" element={<GoldenInspectionPage />} />
-          <Route path="calibration" element={<GoldenReferencePage />} />
-          <Route path="history" element={<ComingSoonPage title="Inspection History" description="Search and revisit complete historical inspection evidence." />} />
+          <Route path="checkpoints" element={<Navigate replace to="/models" />} />
+          <Route path="golden" element={<Navigate replace to="/models" />} />
+          <Route path="measurements" element={<Navigate replace to="/inspection" />} />
+          <Route path="calibration" element={<Navigate replace to="/models" />} />
+          <Route path="history" element={<ReportsPage history />} />
           <Route path="settings" element={<ComingSoonPage title="System Settings" description="Configure local station preferences and future integrations." />} />
           <Route path="*" element={<ComingSoonPage title="Page Not Found" description="The requested inspection module does not exist." />} />
         </Route>

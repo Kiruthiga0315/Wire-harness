@@ -177,3 +177,31 @@ def resolve_calibration(
         # The yellow-tape detector also derives its scale from frame width.
         return CalibrationResolution(False, pixels_per_mm_for_width(image.shape[1]), "width-scaled")
     return CalibrationResolution(False, 0.0, "uncalibrated")
+
+
+def describe_capture_calibration(config: dict, capture_id: str | None) -> dict:
+    """Report declared identities for a preview, with no authority to convert units."""
+    record = config.get("calibration_record") or {}
+    layout = config.get("board_registration") or {}
+    recorded_id = record.get("calibration_id")
+    bound = bool(recorded_id and config.get("image_sha256") and layout.get("board_id") and layout.get("revision")
+                 and record.get("reference_sha256") == config["image_sha256"]
+                 and record.get("board_id") == layout["board_id"]
+                 and record.get("board_revision") == layout["revision"])
+    if capture_id is not None and (not bound or capture_id != recorded_id):
+        status = "IDENTITY_MISMATCH"
+    elif record:
+        status = "UNVERIFIED_DRAFT" if bound else "UNBOUND_DRAFT"
+    else:
+        status = "UNAVAILABLE"
+    return {
+        "status": status,
+        "calibration_id": recorded_id,
+        "capture_calibration_id": capture_id,
+        "camera_intrinsics_id": record.get("camera_intrinsics_id"),
+        "lens_distortion_model_id": record.get("lens_distortion_model_id"),
+        "board_plane_metric_id": record.get("board_plane_metric_id"),
+        "lens_correction_applied": False,
+        "metric_conversion_applied": False,
+        "measurement_uncertainty_mm": None,
+    }

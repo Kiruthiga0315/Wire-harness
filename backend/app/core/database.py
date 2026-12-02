@@ -56,15 +56,9 @@ def initialize_database() -> None:
 
     Base.metadata.create_all(bind=engine)
 
-    with SessionLocal() as session:
-        seed_demo_data(session)
-        try:
-            from app.services.checkpoint_service import CheckpointService
-            CheckpointService(session).sync_from_golden_reference(
-                "DEMO-HARNESS-001", replace=True, scale_to_active_image=True
-            )
-        except Exception as exc:
-            logger.warning("Auto-sync of golden checkpoints skipped during init: %s", exc)
+    if settings.operating_mode == "DEMO":
+        with SessionLocal() as session:
+            seed_demo_data(session)
 
     if settings.database_url.startswith("sqlite"):
         with engine.begin() as connection:
@@ -73,25 +67,16 @@ def initialize_database() -> None:
 
 def seed_demo_data(session: Session) -> None:
     from app.models import Checkpoint, ProductModel
-    from app.services.checkpoint_service import CheckpointService
 
     model_id = "DEMO-HARNESS-001"
     demo_model = session.query(ProductModel).filter_by(model_id=model_id).one_or_none()
-    if demo_model is None:
-        demo_model = ProductModel(
-            model_id=model_id,
-            model_name="Client Wire Harness Sample",
-            description="Client wire harness sample for deterministic inspection demonstration.",
-            revision="V1.0",
-            active=True,
-        )
-        session.add(demo_model)
-        session.commit()
-    else:
-        demo_model.model_name = "Client Wire Harness Sample"
-        demo_model.description = "Client wire harness sample for deterministic inspection demonstration."
-        demo_model.active = True
-        session.commit()
+    if demo_model is not None:
+        return
+    session.add(ProductModel(
+        model_id=model_id, model_name="Client Wire Harness Sample",
+        description="Deterministic inspection demonstration fixture.",
+        revision="V1.0", active=True,
+    ))
 
     checkpoint_specs = [
         ("CP-001", "Upper End Terminal Presence", "Terminal", "Presence", "Present", None, 108, 42, 80, 70),
@@ -108,50 +93,11 @@ def seed_demo_data(session: Session) -> None:
         ("CP-012", "Lower End Terminal Presence", "Terminal", "Presence", "Present", None, 126, 1452, 90, 100),
     ]
 
-    is_test_env = False
-    try:
-        bind = session.get_bind()
-        if bind and str(bind.url) in ("sqlite://", "sqlite:///:memory:"):
-            is_test_env = True
-    except Exception:
-        pass
-
-    if is_test_env:
-        existing = {
-            cp.checkpoint_id: cp
-            for cp in session.query(Checkpoint).filter(Checkpoint.model_id == model_id).all()
-        }
-        for spec in checkpoint_specs:
-            cid, name, cat, itype, exp, tol, x, y, rw, rh = spec
-            if cid not in existing:
-                session.add(
-                    Checkpoint(
-                        checkpoint_id=cid,
-                        model_id=model_id,
-                        checkpoint_name=name,
-                        category=cat,
-                        inspection_type=itype,
-                        expected_value=exp,
-                        tolerance=tol,
-                        reference_x=x,
-                        reference_y=y,
-                        roi_width=rw,
-                        roi_height=rh,
-                        enabled=True,
-                    )
-                )
-        session.commit()
-    else:
-        try:
-            from app.services.checkpoint_service import CheckpointService
-            existing = session.query(Checkpoint).filter(Checkpoint.model_id == model_id).all()
-            has_new_checkpoints = any(cp.checkpoint_id.startswith("CP-T") for cp in existing)
-            if not has_new_checkpoints or len(existing) < 30:
-                CheckpointService(session).sync_from_golden_reference(
-                    model_id=model_id,
-                    replace=True,
-                    scale_to_active_image=True,
-                )
-        except Exception as exc:
-            import logging
-            logging.getLogger("app.database").warning(f"Failed to auto-seed checkpoints from golden: {exc}")
+    # Seed once. An existing recipe may contain intentional edits or deletions.
+    for cid, name, cat, itype, exp, tol, x, y, rw, rh in checkpoint_specs:
+        session.add(Checkpoint(
+            checkpoint_id=cid, model_id=model_id, checkpoint_name=name,
+            category=cat, inspection_type=itype, expected_value=exp, tolerance=tol,
+            reference_x=x, reference_y=y, roi_width=rw, roi_height=rh, enabled=True,
+        ))
+    session.commit()

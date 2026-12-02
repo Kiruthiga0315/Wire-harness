@@ -98,10 +98,10 @@ def test_existing_harness_fixture_produces_real_annotations_without_modification
         Path(__file__).resolve().parents[1]
         / "data"
         / "test_images"
-        / "harness_sample_01.jpeg.jpeg"
+        / "harness_sample_01.jpeg"
     )
     if not fixture.exists():
-        pytest.skip("Private harness fixture is intentionally not committed")
+        pytest.skip("Harness fixture is unavailable")
 
     before = hashlib.sha256(fixture.read_bytes()).hexdigest()
     image = cv2.imread(str(fixture), cv2.IMREAD_COLOR)

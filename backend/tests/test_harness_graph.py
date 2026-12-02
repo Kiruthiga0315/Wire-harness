@@ -45,57 +45,19 @@ def test_graph_api_returns_candidate_coordinates_and_images() -> None:
     async def request_graph() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            return await client.post("/api/engineering/harness-graph/demo")
+            return await client.post("/api/engineering/feature-extraction/demo")
 
     response = asyncio.run(request_graph())
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["production_ready"] is False
-    assert payload["unit"] == "cm"
-    assert payload["pixels_per_cm"] > 0
-    assert payload["metrics"]["total_wire_length_cm"] > 0
-    assert payload["metrics"]["extracted_branch_length_cm"] > 0
-    assert payload["metrics"]["endpoint_count"] == len(payload["endpoints"])
-    assert payload["metrics"]["clustered_junction_count"] == len(payload["junctions"])
-    assert payload["metrics"]["endpoint_count"] > 0
-    assert payload["metrics"]["candidate_junction_pixel_count"] > 0
-    assert payload["metrics"]["total_wire_length_pixels"] > 0
-    assert payload["metrics"]["extracted_branch_count"] == len(
-        payload["measurements"]["node_to_node_distances"]
-    )
-    first_branch = payload["measurements"]["node_to_node_distances"][0]
-    assert first_branch["path_length_cm"] > 0
-    assert first_branch["straight_distance_cm"] > 0
-    first_j_dist = payload["measurements"]["nearest_junction_to_terminal_distances"][0]
-    assert first_j_dist["path_distance_cm"] > 0
-    first_b_dist = payload["measurements"]["branch_to_branch_distances"][0]
-    assert first_b_dist["via_junction_distance_cm"] > 0
-
-    assert payload["sheet_specification"] is not None
-    assert payload["sheet_specification"]["total_terminals"] == 41
-    assert payload["sheet_specification"]["total_junctions"] == 31
-    assert payload["sheet_specification"]["total_nodes"] == 12
-    assert len(payload["sheet_specification"]["node_distances"]) == 6
-    assert len(payload["sheet_specification"]["junction_measurements"]) == 47
-
-    assert "physical_verifications" in payload
-    assert len(payload["physical_verifications"]) > 0
-    pv_cpt01 = next(
-        (pv for pv in payload["physical_verifications"] if pv["checkpoint_id"] == "CP-T01"),
-        payload["physical_verifications"][0],
-    )
-    assert pv_cpt01["checkpoint_id"].startswith("CP-T")
-    assert pv_cpt01["expected_distance_cm"] > 0
-    assert pv_cpt01["detected_distance_cm"] is None
-    assert pv_cpt01["status"] == "REVIEW"
-
-    assert payload["verification_summary"] is not None
-    assert payload["verification_summary"]["total_checkpoints"] == len(payload["physical_verifications"])
-    assert payload["verification_summary"]["pixels_per_cm"] > 0
-
-    assert payload["measurements"]["nodes"]
-    assert payload["measurements"]["nearest_junction_to_terminal_distances"]
-    assert payload["measurements"]["branch_to_branch_distances"]
-    assert payload["images"]["skeleton_image"].startswith("data:image/png;base64,")
-    assert payload["images"]["graph_overlay"].startswith("data:image/png;base64,")
+    assert payload["production_release_eligible"] is False
+    graph = payload["skeleton_features"]
+    assert graph["uncalibrated"] is True
+    assert graph["total_wire_length_pixels"] > 0
+    assert graph["endpoint_candidates"]
+    assert graph["junction_candidates"]
+    assert graph["branches"]
+    assert all(branch["path_length_pixels"] > 0 for branch in graph["branches"])
+    assert payload["visualizations"]["computational_skeleton"].startswith("data:image/png;base64,")
+    assert payload["visualizations"]["branch_paths_visualization"].startswith("data:image/png;base64,")

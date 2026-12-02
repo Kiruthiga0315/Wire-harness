@@ -97,6 +97,28 @@ export interface OperatorInput {
 
 export interface HarnessVerdict {
   persistence_status: string
+  production_release_eligible: boolean
+  checkpoint_evidence?: {
+    registration: string
+    transformation?: { method: string } | null
+    calibration?: { status: string } | null
+    projection_rejections?: { checkpoint_id: string; reason: string }[]
+    registration_diagnostics?: { attempts: { method: string | null; reasons: string[] }[] } | null
+    marked_image: string | null
+    notes: string[]
+    branches: { branch_id: string; path_length_pixels: number }[]
+    mask_occupied_percentage: number | null
+    observations: {
+      checkpoint_id: string
+      expected_value: number | null
+      detected_value: number | null
+      unit: string
+      status: string
+      message: string
+      foreground_pixels: number | null
+      pixel_observation?: { kind: string; value: number | boolean; units: string } | null
+    }[]
+  }
   verdict_id: string
   timestamp: string
   verdict: HarnessVerdictType

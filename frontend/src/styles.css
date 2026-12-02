@@ -1134,3 +1134,58 @@ tbody tr:hover { background: #fafbfd; }
   flex-shrink: 0;
   margin-top: 2px;
 }
+
+.diagnostic-comparison, .diagnostic-single {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+}
+.diagnostic-comparison { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.diagnostic-single { grid-template-columns: minmax(0, 1fr); }
+.diagnostic-image { min-width: 0; margin: 0; color: #e2e8f0; }
+.diagnostic-image figcaption, .diagnostic-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.diagnostic-image figcaption { justify-content: space-between; margin-bottom: 8px; }
+.diagnostic-viewport {
+  overflow: auto;
+  max-height: 480px;
+  border: 1px solid #48617d;
+  border-radius: 4px;
+}
+.diagnostic-viewport img { display: block; height: auto; }
+.diagnostic-viewport .diagnostic-fit { max-width: 100%; margin-inline: auto; }
+.diagnostic-viewport .diagnostic-native { max-width: none; image-rendering: pixelated; }
+.diagnostic-digest { overflow-wrap: anywhere; }
+.reference-preview { display: block; max-width: 100%; max-height: 320px; }
+@media (max-width: 760px) {
+  .diagnostic-comparison { grid-template-columns: minmax(0, 1fr); }
+}
+.recipe-input {
+  display: grid;
+  gap: 4px;
+  max-width: 100%;
+  width: fit-content;
+}
+.recipe-input select {
+  max-width: min(100%, 42ch);
+  min-height: 40px;
+  padding: 6px 10px;
+}
+
+.recipe-panel { padding: clamp(14px, 2vw, 24px); margin-block-end: 16px; }
+.recipe-panel h2 { margin-block-start: 0; }
+.recipe-panel table caption { text-align: start; font-weight: 600; padding-block: 10px; }
+.recipe-fields { display: grid; gap: 10px; padding: 0; margin: 0; min-inline-size: 0; border: 0; }
+.recipe-fields p { margin: 0; }
+.recipe-fields .button { justify-self: start; }
+.recipe-fields input, .recipe-fields textarea { max-width: 100%; }
+.recipe-fields textarea { display: block; width: min(100%, 55ch); min-height: 6rem; }
+.recipe-authoring { margin-block-start: 16px; }
+.recipe-record { max-height: 420px; overflow: auto; }
+.diagnostic-tools select, .diagnostic-tools a { color: #e2e8f0; background: #1e334b; }
+.diagnostic-tools select { min-height: 36px; padding-inline: 6px; }
+.diagnostic-tools a { border: 1px solid #48617d; }

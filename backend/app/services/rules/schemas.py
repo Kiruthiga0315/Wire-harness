@@ -150,6 +150,7 @@ class InspectionContext(BaseModel):
     acquisition_verified: bool = False
     operator_verified: bool = False
     execution_mode: str = "inspection"
+    operating_mode: Literal["DEMO", "ENGINEERING", "PRODUCTION"] | None = None
     reference_revision: str | None = None
     acquisition_issue: str | None = None
     vision: VisionEvidence
@@ -175,8 +176,11 @@ class HarnessVerdict(BaseModel):
     reference_revision: str | None = None
     drawing_revision: str | None = None
     execution_mode: str = "inspection"
+    operating_mode: Literal["DEMO", "ENGINEERING", "PRODUCTION"] | None = None
     rule_pack_versions: dict[str, str] = Field(default_factory=dict)
     reference_configuration: dict[str, Any] | None = None
+    checkpoint_evidence: dict[str, Any] | None = None
+    request_fingerprint: str | None = None
     rule_pack_snapshot: dict[str, Any] = Field(default_factory=dict)
     production_release_eligible: Literal[False] = False
     production_uncertainty_policy: Literal["unapproved"] = "unapproved"

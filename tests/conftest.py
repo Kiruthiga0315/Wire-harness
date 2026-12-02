@@ -13,7 +13,8 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _clean_active_image_environment() -> None:
+def _clean_active_image_environment(monkeypatch) -> None:
+    monkeypatch.setenv("OPERATING_MODE", "DEMO")
     try:
         from app.services.active_image_service import active_image_service
         active_image_service.reset_to_demo()

@@ -63,8 +63,7 @@ and searches for trained-weight formats and platform-specific integrations.
 - FastAPI startup writes logs and initializes SQLite/runtime directories. A stateless Streamlit upload path
   should avoid that lifecycle and operate entirely in memory.
 - PostgreSQL is optional and not required for the uploaded-image engineering pipeline.
-- The physical demo image has the filename `harness_sample_01.jpeg.jpeg`, while APIs expose the logical
-  name `harness_sample_01.jpeg`.
+- The demo API serves the landscape fixture `harness_sample_01.jpeg`.
 
 ## Dependency findings
 

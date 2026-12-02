@@ -35,6 +35,9 @@ class MockCheckpointResult(BaseModel):
 
 
 class MockInspectionResponse(BaseModel):
+    execution_mode: Literal["mock"] = "mock"
+    operating_mode: Literal["DEMO"] = "DEMO"
+    production_release_eligible: Literal[False] = False
     inspection_id: str
     model_id: str
     model_name: str

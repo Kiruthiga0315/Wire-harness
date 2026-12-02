@@ -17,6 +17,8 @@ class HealthResponse(BaseModel):
     database: str
     ai_mode: str
     camera_mode: str
+    operating_mode: str
+    production_release_eligible: bool = False
     timestamp: datetime
 
 
@@ -30,7 +32,8 @@ def health_check() -> HealthResponse:
         version=settings.app_version,
         environment=settings.environment,
         database=database_status,
-        ai_mode=settings.ai_mode,
-        camera_mode=settings.camera_mode,
+        ai_mode="UNVALIDATED_ENGINEERING_PIPELINE",
+        camera_mode="UNAVAILABLE",
+        operating_mode=settings.operating_mode,
         timestamp=datetime.now(UTC),
     )

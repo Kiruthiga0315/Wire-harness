@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -8,17 +9,21 @@ from typing import Any
 
 from uuid import UUID
 from typing import Literal
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
 
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.routes.reference_revisions import authorize_editor
 from app.core.database import get_db
 from app.core.settings import get_settings
 from app.models.rule_verdict import RuleVerdictRecord
+from app.schemas.board_registration import CaptureRegistration
 from app.services.active_image_service import active_image_service
 from app.services.cloud_io import MAX_UPLOAD_BYTES, decode_uploaded_image
 from app.services.golden_reference_service import golden_reference_service
+from app.services.reference_registry import ReferenceRevision, inspection_configuration
 from app.services.rules.engine import rule_engine
 from app.services.rules.loader import rule_pack_loader
 from app.services.rules.schemas import (
@@ -64,6 +69,9 @@ def _persist_verdict(verdict: HarnessVerdict, operator_input: OperatorInput | No
         db.add(record)
         db.commit()
         verdict.persistence_status = "saved"
+    except IntegrityError:
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
         logger.exception("Failed to persist rule inspection")
@@ -89,7 +97,51 @@ def _evaluate(db, image, variant, part_no, operator, name, revision, override=No
         verdict = rule_engine.evaluate_image(image, operator, variant, part_no, cfg, override, mode)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         raise HTTPException(422, detail=f"Invalid inspection configuration: {exc}") from exc
+    verdict.operating_mode = get_settings().operating_mode
     _persist_verdict(verdict, verdict.operator_input, db)
+    return verdict
+
+
+def _existing_job(db: Session, job_id: str, fingerprint: str) -> HarnessVerdict | None:
+    row = db.query(RuleVerdictRecord).filter_by(verdict_id=job_id).first()
+    if row is None:
+        return None
+    if not isinstance(row.results_json, dict) or row.results_json.get("request_fingerprint") != fingerprint:
+        raise HTTPException(409, "Inspection job already belongs to different evidence")
+    return HarnessVerdict.model_validate(row.results_json)
+
+
+def _evaluate_registered(db, identity, job_id, image, content, operator, mode, capture=None, actor=None):
+    capture_digest = hashlib.sha256(content).hexdigest()
+    evidence = [identity, capture_digest, operator.model_dump(mode="json") if operator else None, mode]
+    if capture is not None:
+        evidence.extend((capture.model_dump(mode="json"), actor))
+    fingerprint = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    if existing := _existing_job(db, job_id, fingerprint):
+        return existing
+    row = db.get(ReferenceRevision, identity)
+    if row is None:
+        raise HTTPException(404, "Reference revision unavailable")
+    try:
+        config = inspection_configuration(row)
+        spec = config.get("factory_specification") or {}
+        variant = spec.get("variant", row.part_number)
+        verdict = rule_engine.evaluate_image(
+            image, operator, variant, row.part_number, config,
+            execution_mode=mode, reference_bytes=row.image_bytes, capture_sha256=capture_digest,
+            capture_registration=capture, capture_actor=actor,
+        )
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise HTTPException(422, detail=f"Invalid inspection configuration: {exc}") from exc
+    verdict.verdict_id = job_id
+    verdict.request_fingerprint = fingerprint
+    verdict.operating_mode = get_settings().operating_mode
+    try:
+        _persist_verdict(verdict, verdict.operator_input, db)
+    except IntegrityError as exc:
+        if existing := _existing_job(db, job_id, fingerprint):
+            return existing
+        raise HTTPException(503, "Inspection audit could not be saved") from exc
     return verdict
 
 
@@ -100,7 +152,7 @@ def evaluate_rules(
 ) -> HarnessVerdict:
     """Deterministic evaluation of harness quality rules against vision evidence and operator inputs."""
     # 1. Acquire Image
-    mode = "inspection"
+    mode = "uploaded_preview"
     if request.image_base64 is not None:
         try:
             raw_bytes = base64.b64decode(request.image_base64, validate=True)
@@ -137,23 +189,43 @@ def evaluate_rules(
 
 @router.post("/evaluate/upload", response_model=HarnessVerdict)
 def evaluate_uploaded_image(
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
     variant: str = Form("YH200502"),
     part_no: str = Form("YH200502"),
     operator_inputs_json: str | None = Form(None),
     config_name: Literal["active", "confirmed"] = Form("active"),
     drawing_revision: str | None = Form(None),
     override_pixels_per_mm: float | None = Form(None, gt=0, allow_inf_nan=False),
+    registry_product: str | None = Form(None),
+    registry_part: str | None = Form(None),
+    registry_drawing: str | None = Form(None),
+    registry_revision: str | None = Form(None),
+    job_id: UUID | None = Form(None),
+    demo_sample: bool = Form(False),
+    capture_registration_json: str | None = Form(None, max_length=32_768),
+    authorization: str | None = Header(None),
     db: Session = Depends(get_db),
 ) -> HarnessVerdict:
     """Evaluate an uploaded image file with optional JSON-encoded operator inputs."""
+    identity = (registry_product, registry_part, registry_drawing, registry_revision)
+    registered = all(identity) and job_id is not None
+    if (any(identity) or job_id is not None) and not registered:
+        raise HTTPException(422, "Provide the full reference identity and inspection job ID")
+    if demo_sample and (file is not None or not registered or get_settings().operating_mode != "DEMO"):
+        raise HTTPException(422, "Select a registered recipe and use the demo sample in DEMO mode")
+    if not demo_sample and file is None:
+        raise HTTPException(422, "An inspection image is required")
     try:
-        content = file.file.read(MAX_UPLOAD_BYTES + 1)
-        bgr_image = decode_uploaded_image(
-            content,
-            filename=file.filename or "upload.png",
-            content_type=file.content_type or "image/jpeg",
-        )
+        if demo_sample:
+            sample = active_image_service.load_demo_image()
+            content, bgr_image = sample.data, sample.bgr_image
+        else:
+            content = file.file.read(MAX_UPLOAD_BYTES + 1)
+            bgr_image = decode_uploaded_image(
+                content,
+                filename=file.filename or "upload.png",
+                content_type=file.content_type or "image/jpeg",
+            )
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -171,7 +243,23 @@ def evaluate_uploaded_image(
                 detail=f"Malformed operator_inputs_json: {exc}",
             ) from exc
 
-    return _evaluate(db, bgr_image, variant, part_no, op_input, config_name, drawing_revision, override_pixels_per_mm)
+    capture = None
+    actor = None
+    if capture_registration_json is not None:
+        if not registered or demo_sample:
+            raise HTTPException(422, "Capture registration metadata requires an uploaded image and selected reference")
+        try:
+            capture = CaptureRegistration.model_validate_json(capture_registration_json)
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid capture registration metadata") from exc
+        if capture.landmarks:
+            actor = authorize_editor(authorization)
+    if registered:
+        if override_pixels_per_mm is not None:
+            raise HTTPException(422, "Registry inspections use the reference calibration record")
+        return _evaluate_registered(db, identity, str(job_id), bgr_image, content, op_input,
+                                    "demo" if demo_sample else "uploaded_preview", capture, actor)
+    return _evaluate(db, bgr_image, variant, part_no, op_input, config_name, drawing_revision, override_pixels_per_mm, mode="uploaded_preview")
 
 
 @router.get("/pack")
@@ -203,7 +291,7 @@ def get_verdict_by_id(
     record = db.query(RuleVerdictRecord).filter_by(verdict_id=verdict_id).first()
     if record:
         if isinstance(record.results_json, dict) and "rule_results" in record.results_json:
-            return record.results_json
+            return {**record.results_json, "production_release_eligible": False}
         return {
             "verdict_id": record.verdict_id,
             "timestamp": record.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -217,6 +305,7 @@ def get_verdict_by_id(
             "reaction_plan": record.reaction_plan,
             "reasons": record.reasons_json,
             "rule_results": record.results_json,
+            "production_release_eligible": False,
             "operator_input": record.operator_input_json,
         }
 
@@ -224,7 +313,8 @@ def get_verdict_by_id(
     json_path = _results_dir() / f"{verdict_id}.json"
     if json_path.is_file():
         try:
-            return json.loads(json_path.read_text(encoding="utf-8"))
+            return {**json.loads(json_path.read_text(encoding="utf-8")),
+                    "production_release_eligible": False, "persistence_status": "legacy_snapshot"}
         except Exception as exc:
             logger.warning("Error reading verdict JSON file %s: %s", json_path, exc)
 
@@ -253,6 +343,8 @@ def list_verdicts(
             "verdict_id": r.verdict_id,
             "timestamp": r.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "verdict": r.verdict,
+            "production_release_eligible": False,
+            "operating_mode": (r.results_json or {}).get("operating_mode") if isinstance(r.results_json, dict) else None,
             "variant": r.variant,
             "part_no": r.part_no,
             "rule_pack_version": r.rule_pack_version,

@@ -1,9 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import type { InspectionState, MockCheckpointResult, MockInspectionResponse } from '../types/inspection'
 import { ACTIVE_IMAGE_URL, getActiveImageMetadata, resetActiveImage, uploadActiveImage } from '../services/api'
 
 export interface LoadedImage {
   url: string
+  imageSha256?: string
   name: string
   source: 'demo' | 'upload'
   size: number
@@ -21,29 +21,21 @@ interface InspectionContextType {
   activeVersion: number
   imageLoading: boolean
   setImageLoading: React.Dispatch<React.SetStateAction<boolean>>
-  inspectionState: InspectionState
-  setInspectionState: React.Dispatch<React.SetStateAction<InspectionState>>
-  inspection: MockInspectionResponse | null
-  setInspection: React.Dispatch<React.SetStateAction<MockInspectionResponse | null>>
-  selectedResult: MockCheckpointResult | null
-  setSelectedResult: React.Dispatch<React.SetStateAction<MockCheckpointResult | null>>
   error: string | null
   setError: React.Dispatch<React.SetStateAction<string | null>>
-  clearInspection: () => void
   handleReset: () => void
 }
 
 const InspectionContext = createContext<InspectionContextType | undefined>(undefined)
 
 export function InspectionProvider({ children }: { children: React.ReactNode }) {
+  const mutationInProgress = useRef(false)
+  const imageGeneration = useRef(0)
   const objectUrlRef = useRef<string | null>(null)
   const [image, setImage] = useState<LoadedImage | null>(null)
   const [imageLoading, setImageLoading] = useState(false)
   const [syncingActiveImage, setSyncingActiveImage] = useState(false)
   const [activeVersion, setActiveVersion] = useState(1)
-  const [inspectionState, setInspectionState] = useState<InspectionState>('READY')
-  const [inspection, setInspection] = useState<MockInspectionResponse | null>(null)
-  const [selectedResult, setSelectedResult] = useState<MockCheckpointResult | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const releaseObjectUrl = useCallback(() => {
@@ -54,19 +46,24 @@ export function InspectionProvider({ children }: { children: React.ReactNode }) 
   }, [])
 
   const reloadActiveImage = useCallback(async () => {
+    const generation = imageGeneration.current
     try {
       const meta = await getActiveImageMetadata()
+      if (generation !== imageGeneration.current) return
       if (meta) {
         const version = Date.now()
         setImage({
           url: `${ACTIVE_IMAGE_URL}?v=${version}`,
           name: meta.filename,
+          imageSha256: meta.image_sha256,
           source: meta.source,
           size: meta.size,
           width: meta.width,
           height: meta.height,
         })
-        setActiveVersion(version)
+        setActiveVersion(generation)
+      } else {
+        setImage(null)
       }
     } catch {
       // Silently ignore initialization error
@@ -81,19 +78,16 @@ export function InspectionProvider({ children }: { children: React.ReactNode }) 
     return () => releaseObjectUrl()
   }, [releaseObjectUrl])
 
-  const clearInspection = useCallback(() => {
-    setInspection(null)
-    setSelectedResult(null)
-    setInspectionState('READY')
-  }, [])
 
   const setImageBlob = useCallback(async (blob: Blob, name: string, source: LoadedImage['source']) => {
+    if (mutationInProgress.current) return
+    mutationInProgress.current = true
+    const generation = ++imageGeneration.current
     releaseObjectUrl()
     const localUrl = URL.createObjectURL(blob)
     objectUrlRef.current = localUrl
     setImage({ url: localUrl, name, source, size: blob.size, width: null, height: null })
     setError(null)
-    clearInspection()
     setSyncingActiveImage(true)
 
     try {
@@ -103,12 +97,13 @@ export function InspectionProvider({ children }: { children: React.ReactNode }) 
         setImage({
           url: `${ACTIVE_IMAGE_URL}?v=${version}`,
           name: meta.filename,
+          imageSha256: meta.image_sha256,
           source: 'upload',
           size: meta.size,
           width: meta.width,
           height: meta.height,
         })
-        setActiveVersion(version)
+        setActiveVersion(generation)
       } else {
         await resetActiveImage()
         const meta = await getActiveImageMetadata()
@@ -116,35 +111,44 @@ export function InspectionProvider({ children }: { children: React.ReactNode }) 
         setImage({
           url: `${ACTIVE_IMAGE_URL}?v=${version}`,
           name: meta?.filename ?? name,
+          imageSha256: meta?.image_sha256,
           source: 'demo',
           size: meta?.size ?? blob.size,
           width: meta?.width ?? null,
           height: meta?.height ?? null,
         })
-        setActiveVersion(version)
+        setActiveVersion(generation)
       }
     } catch (err) {
+      setImage(null)
       setError(err instanceof Error ? err.message : 'Failed to sync image to backend.')
     } finally {
+      mutationInProgress.current = false
       setSyncingActiveImage(false)
     }
-  }, [clearInspection, releaseObjectUrl])
+  }, [releaseObjectUrl])
 
   const uploadActiveImageFile = useCallback(async (file: File) => {
     await setImageBlob(file, file.name, 'upload')
   }, [setImageBlob])
 
   const handleReset = useCallback(() => {
+    if (mutationInProgress.current) return
+    mutationInProgress.current = true
+    imageGeneration.current++
     releaseObjectUrl()
     setImage(null)
     setError(null)
     setImageLoading(false)
-    clearInspection()
     setSyncingActiveImage(true)
     void resetActiveImage()
       .then(() => reloadActiveImage())
-      .finally(() => setSyncingActiveImage(false))
-  }, [clearInspection, releaseObjectUrl, reloadActiveImage])
+      .catch((err: unknown) => setError(err instanceof Error ? err.message : "Failed to reset image."))
+      .finally(() => {
+        mutationInProgress.current = false
+        setSyncingActiveImage(false)
+      })
+  }, [releaseObjectUrl, reloadActiveImage])
 
   const value: InspectionContextType = {
     image,
@@ -156,15 +160,8 @@ export function InspectionProvider({ children }: { children: React.ReactNode }) 
     activeVersion,
     imageLoading,
     setImageLoading,
-    inspectionState,
-    setInspectionState,
-    inspection,
-    setInspection,
-    selectedResult,
-    setSelectedResult,
     error,
     setError,
-    clearInspection,
     handleReset,
   }
 

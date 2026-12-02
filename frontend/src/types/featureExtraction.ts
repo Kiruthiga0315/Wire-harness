@@ -115,6 +115,7 @@ export interface GeometricFeatures {
 }
 
 export interface FeatureVisualizations {
+  computational_skeleton?: string
   // 10 Diagnostic Engineering Views
   original_image?: string | null
   preprocessed_image?: string | null
@@ -136,7 +137,7 @@ export interface FeatureVisualizations {
 
 export interface QualityControlSummary {
   quality_status: 'PASS' | 'REVIEW' | 'REJECT'
-  segmentation_confidence: number
+  segmentation_confidence: number | null
   image_quality_status: string
   detected_components_count: number
   endpoints_count: number
@@ -148,6 +149,22 @@ export interface QualityControlSummary {
 }
 
 export interface FeatureExtractionResponse {
+  mask_sha256?: string
+  wire_colors: { name: string; pixel_count: number; status: string }[]
+  analysis_id: string
+  image_sha256: string
+  source_filename: string
+  acquisition_source: string
+  operating_mode: string
+  processing_version: string
+  model_identity: string | null
+  reference_revision: string | null
+  measurement_uncertainty: number | null
+  processing_state: 'FAILED' | 'REVIEW_REQUIRED' | 'COMPLETED'
+  production_release_eligible: false
+  calibration_status: string
+  checkpoint_projection_status: string
+  rotation_applied_deg: number
   image_dimensions: ImageDimensions
   edge_statistics: EdgeStatistics
   contour_information: ContourInformation
