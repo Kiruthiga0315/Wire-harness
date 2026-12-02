@@ -71,6 +71,8 @@ def test_real_data_matrix_and_blank_label():
     zxingcpp = pytest.importorskip("zxingcpp")
     service = StickerInspectionService()
     closeup = Path(__file__).resolve().parents[1] / "data" / "reference_sticker_closeup.jpg"
+    if not closeup.is_file():
+        pytest.skip("Optional real Data Matrix close-up not distributed")
     image = cv2.imread(str(closeup))
     assert image is not None
     decoded, = zxingcpp.read_barcodes(image)

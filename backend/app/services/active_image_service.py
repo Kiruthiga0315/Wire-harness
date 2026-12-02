@@ -29,7 +29,10 @@ def _cache_dir() -> Path:
 
 def resolve_demo_image() -> Path | None:
     path = get_settings().project_root / "data" / "test_images" / DEMO_IMAGE_LOGICAL_NAME
-    return path if path.is_file() else None
+    if path.is_file():
+        return path
+    board = get_settings().project_root / "images_001" / "001" / "001_01_board_crop.png"
+    return board if board.is_file() else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +60,13 @@ class ActiveImageService:
                 f"Demo image is missing from data/test_images/{DEMO_IMAGE_LOGICAL_NAME}"
             )
         data = image_path.read_bytes()
-        image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError(f"Unable to decode demo image at {image_path}")
         height, width = image.shape[:2]
         return ActiveImageRecord(
             filename=DEMO_IMAGE_LOGICAL_NAME,
-            content_type="image/jpeg",
+            content_type="image/png" if image_path.suffix == ".png" else "image/jpeg",
             data=data,
             bgr_image=image,
             width=width,

@@ -6,6 +6,8 @@ import numpy as np
 from fastapi import APIRouter, File, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse
 
+from app.core.settings import get_settings
+
 from app.services.active_image_service import (
     DEMO_IMAGE_LOGICAL_NAME,
     active_image_service,
@@ -197,10 +199,10 @@ def get_demo_image() -> FileResponse:
 
     return FileResponse(
         path=image_path,
-        media_type="image/jpeg",
-        filename=DEMO_IMAGE_LOGICAL_NAME,
+        media_type="image/png" if image_path.suffix == ".png" else "image/jpeg",
+        filename=image_path.name,
         headers={
             "Cache-Control": "no-store",
-            "X-Image-Source": f"data/test_images/{DEMO_IMAGE_LOGICAL_NAME}",
+            "X-Image-Source": image_path.relative_to(get_settings().project_root).as_posix(),
         },
     )

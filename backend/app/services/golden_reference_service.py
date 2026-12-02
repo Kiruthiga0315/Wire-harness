@@ -43,6 +43,26 @@ class GoldenReferenceService:
         self.golden_image_path = self.data_dir / "golden_harness.png"
         self.sheet_image_path = self.data_dir / "measurement_sheet.png"
 
+    def generate_pixel_checkpoints(self, image_bgr, *, image_name="workpiece.png", save_as_golden=False):
+        """Read-only diagnostic suggestions from the upstream terminal tracer."""
+        if save_as_golden:
+            raise ValueError("Create an immutable reference revision to save checkpoints")
+        from app.services.wire_tracing_service import wire_tracing_service
+
+        result = wire_tracing_service.analyze_image(image_bgr)
+        connections = sorted(result.connections, key=lambda connection: -connection.actual_path_length_px)
+        checkpoints = []
+        for terminal in result.terminals:
+            connection = next((item for item in connections
+                               if terminal.terminal_id in (item.from_terminal, item.to_terminal)), None)
+            checkpoints.append({
+                "checkpoint_id": f"CP-{terminal.terminal_id}",
+                "reference_x": terminal.centre_x, "reference_y": terminal.centre_y,
+                "length_px": connection.actual_path_length_px if connection else None,
+                "status": "NEEDS_CONFIRMATION",
+            })
+        return {"source_name": image_name, "unit": "px", "checkpoints": checkpoints}
+
     def get_inspection_configuration(self, name: str = "active") -> dict[str, Any]:
         files = {"active": self.json_path, "confirmed": self.data_dir / "golden_measurements_confirmed.json"}
         if name not in files:
